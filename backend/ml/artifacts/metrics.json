@@ -1,0 +1,197 @@
+{
+  "test_period": "2014Q1 to 2015Q3",
+  "test_shipments": 1476,
+  "test_late_rate": 0.1572,
+  "model": {
+    "roc_auc": 0.8126,
+    "average_precision": 0.3463,
+    "brier": 0.1103,
+    "log_loss": 0.3489
+  },
+  "baselines": {
+    "lane_record": {
+      "roc_auc": 0.7907,
+      "average_precision": 0.3297,
+      "brier": 0.1167,
+      "log_loss": 0.3767
+    },
+    "network_rate": {
+      "roc_auc": 0.5252,
+      "average_precision": 0.1626,
+      "brier": 0.1326,
+      "log_loss": 0.4352
+    },
+    "constant": {
+      "roc_auc": 0.4204,
+      "average_precision": 0.1369,
+      "brier": 0.1352,
+      "log_loss": 0.448
+    }
+  },
+  "gain_over_lane_record": {
+    "roc_auc": {
+      "mean": 0.0219,
+      "low": 0.0069,
+      "high": 0.0356
+    },
+    "average_precision": {
+      "mean": 0.0166,
+      "low": -0.0043,
+      "high": 0.0429
+    },
+    "brier": {
+      "mean": -0.0063,
+      "low": -0.008,
+      "high": -0.0047
+    }
+  },
+  "calibration_error": 0.0452,
+  "reliability": [
+    {
+      "predicted": 0.0403,
+      "observed": 0.0162,
+      "count": 185
+    },
+    {
+      "predicted": 0.0562,
+      "observed": 0.0109,
+      "count": 183
+    },
+    {
+      "predicted": 0.0698,
+      "observed": 0.0269,
+      "count": 186
+    },
+    {
+      "predicted": 0.0879,
+      "observed": 0.0054,
+      "count": 184
+    },
+    {
+      "predicted": 0.1435,
+      "observed": 0.1576,
+      "count": 184
+    },
+    {
+      "predicted": 0.2503,
+      "observed": 0.3081,
+      "count": 185
+    },
+    {
+      "predicted": 0.3302,
+      "observed": 0.3804,
+      "count": 184
+    },
+    {
+      "predicted": 0.3961,
+      "observed": 0.3514,
+      "count": 185
+    }
+  ],
+  "top_fifth": {
+    "share_of_late_caught": 0.4741,
+    "precision": 0.3729
+  },
+  "delay_bound": {
+    "target_coverage": 0.9,
+    "raw_coverage": 0.9377,
+    "conformal_coverage": 0.9383,
+    "mean_bound_days": 7.68
+  },
+  "expected_days": {
+    "mae": 4.16,
+    "mean_predicted": 2.95,
+    "mean_observed": 2.7
+  },
+  "feature_importance": [
+    {
+      "feature": "lane_late_rate",
+      "label": "Late rate for this supplier and country pair",
+      "share": 0.2873
+    },
+    {
+      "feature": "supplier_volume",
+      "label": "Supplier's delivery count, last 12 months",
+      "share": 0.2293
+    },
+    {
+      "feature": "supplier_late_rate",
+      "label": "Supplier's late rate, last 12 months",
+      "share": 0.0968
+    },
+    {
+      "feature": "log_value",
+      "label": "Order value",
+      "share": 0.0564
+    },
+    {
+      "feature": "mode_late_rate",
+      "label": "Late rate for this transport mode",
+      "share": 0.0545
+    },
+    {
+      "feature": "lead_time_days",
+      "label": "Planned lead time",
+      "share": 0.0539
+    },
+    {
+      "feature": "log_weight",
+      "label": "Shipment weight",
+      "share": 0.0421
+    },
+    {
+      "feature": "lane_mean_delay",
+      "label": "Average delay for this supplier and country pair",
+      "share": 0.0361
+    },
+    {
+      "feature": "lane_volume",
+      "label": "Deliveries on this supplier and country pair",
+      "share": 0.0341
+    },
+    {
+      "feature": "via_hub",
+      "label": "Ships through a regional hub",
+      "share": 0.0322
+    },
+    {
+      "feature": "supplier_mean_delay",
+      "label": "Supplier's average delay, last 12 months",
+      "share": 0.0243
+    },
+    {
+      "feature": "destination_mean_delay",
+      "label": "Average delay into this country",
+      "share": 0.0194
+    },
+    {
+      "feature": "mode",
+      "label": "Transport mode",
+      "share": 0.0117
+    },
+    {
+      "feature": "destination_late_rate",
+      "label": "Late rate into this country",
+      "share": 0.0112
+    },
+    {
+      "feature": "network_late_rate",
+      "label": "Late rate across all deliveries, last 12 months",
+      "share": 0.0089
+    },
+    {
+      "feature": "lines",
+      "label": "Order lines in the shipment",
+      "share": 0.0018
+    }
+  ],
+  "training": {
+    "dataset": "USAID SCMS Delivery History (public domain)",
+    "shipments": 7030,
+    "suppliers": 73,
+    "countries": 43,
+    "period": "2006-05 to 2015-12",
+    "late_rate": 0.1138,
+    "horizon_days": 30
+  }
+}

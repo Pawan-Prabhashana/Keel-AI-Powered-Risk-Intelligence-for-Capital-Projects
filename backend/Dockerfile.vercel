@@ -1,0 +1,17 @@
+# The public demo on Vercel: read-only, no keys, demo data built in.
+FROM python:3.12-slim
+# LightGBM needs the OpenMP runtime.
+RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 \
+  && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 HF_HUB_OFFLINE=1 \
+  READ_ONLY=true REQUESTS_PER_MINUTE=60 DB_PATH=/tmp/keel.db
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY . .
+RUN DB_PATH=/app/demo.db python -m demo.seed
+# Only /tmp is writable at run time. The demo's dates are relative to the day it
+# was built, so a snapshot older than a week is left out and rebuilt on start.
+CMD ["sh", "-c", "find demo.db -mtime -7 -exec cp {} /tmp/keel.db ';'; \
+exec uvicorn api.app:create_app --factory --host 0.0.0.0 --port ${PORT:-80}"]

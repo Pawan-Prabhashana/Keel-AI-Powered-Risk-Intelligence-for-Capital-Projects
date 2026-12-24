@@ -1,0 +1,14 @@
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "W"]
+ignore = [
+    "UP006", "UP007", "UP035", "UP045",  # typing style is consistent across the codebase
+    "B008",                              # FastAPI dependencies are declared as defaults
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

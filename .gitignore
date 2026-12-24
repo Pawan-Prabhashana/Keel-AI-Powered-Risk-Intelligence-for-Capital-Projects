@@ -12,5 +12,17 @@ node_modules/
 .env
 *.log
 
+# Local databases (rebuilt on first start)
+*.db
+*.db-wal
+*.db-shm
+*.bak
+
 # OS
 .DS_Store
+
+# Local tooling and generated output
+.claude/
+backend/reports/
+backend/test_scripts/
+.pytest_cache/

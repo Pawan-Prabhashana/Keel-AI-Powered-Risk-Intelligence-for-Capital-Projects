@@ -1,0 +1,6 @@
+-c requirements.txt
+httpx>=0.27,<1
+pytest>=8,<10
+ruff>=0.8,<1
+# Only training needs it; serving does not.
+scikit-learn>=1.5,<2

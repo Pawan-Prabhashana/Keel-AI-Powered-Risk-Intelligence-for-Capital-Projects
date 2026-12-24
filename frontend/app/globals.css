@@ -1,122 +1,289 @@
 @import 'tailwindcss';
+@import '@fontsource-variable/inter';
+@import '@fontsource-variable/space-grotesk';
+@import '@fontsource-variable/jetbrains-mono';
 @import 'tw-animate-css';
 
-@custom-variant dark (&:is(.dark *));
-
-@theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-changa);
-  --font-mono: var(--font-changa);
-  --color-sidebar-ring: var(--sidebar-ring);
-  --color-sidebar-border: var(--sidebar-border);
-  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
-  --color-sidebar-accent: var(--sidebar-accent);
-  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
-  --color-sidebar-primary: var(--sidebar-primary);
-  --color-sidebar-foreground: var(--sidebar-foreground);
-  --color-sidebar: var(--sidebar);
-  --color-chart-5: var(--chart-5);
-  --color-chart-4: var(--chart-4);
-  --color-chart-3: var(--chart-3);
-  --color-chart-2: var(--chart-2);
-  --color-chart-1: var(--chart-1);
-  --color-ring: var(--ring);
-  --color-input: var(--input);
-  --color-border: var(--border);
-  --color-destructive: var(--destructive);
-  --color-accent-foreground: var(--accent-foreground);
-  --color-accent: var(--accent);
-  --color-muted-foreground: var(--muted-foreground);
-  --color-muted: var(--muted);
-  --color-secondary-foreground: var(--secondary-foreground);
-  --color-secondary: var(--secondary);
-  --color-primary-foreground: var(--primary-foreground);
-  --color-primary: var(--primary);
-  --color-popover-foreground: var(--popover-foreground);
-  --color-popover: var(--popover);
-  --color-card-foreground: var(--card-foreground);
-  --color-card: var(--card);
-  --radius-sm: calc(var(--radius) - 4px);
-  --radius-md: calc(var(--radius) - 2px);
-  --radius-lg: var(--radius);
-  --radius-xl: calc(var(--radius) + 4px);
-}
+/* =========================================================================
+   KEEL DESIGN TOKENS
+   A keel is a ship's backbone: stability against hidden risk.
+   The instrument is dark, cool, and precise: a flight-ops console for
+   supply-chain risk. Every color, type and space value lives here.
+   Nothing downstream should hardcode a hex.
+   ========================================================================= */
 
 :root {
-  --radius: 0.3rem;
-  --background: oklch(1 0 0);
-  --foreground: oklch(0.141 0.005 285.823);
-  --card: oklch(1 0 0);
-  --card-foreground: oklch(0.141 0.005 285.823);
-  --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.141 0.005 285.823);
-  --primary: oklch(0.606 0.25 292.717);
-  --primary-foreground: oklch(0.969 0.016 293.756);
-  --secondary: oklch(0.967 0.001 286.375);
-  --secondary-foreground: oklch(0.21 0.006 285.885);
-  --muted: oklch(0.967 0.001 286.375);
-  --muted-foreground: oklch(0.552 0.016 285.938);
-  --accent: oklch(0.967 0.001 286.375);
-  --accent-foreground: oklch(0.21 0.006 285.885);
-  --destructive: oklch(0.577 0.245 27.325);
-  --border: oklch(0.92 0.004 286.32);
-  --input: oklch(0.92 0.004 286.32);
-  --ring: oklch(0.606 0.25 292.717);
-  --chart-1: oklch(0.646 0.222 41.116);
-  --chart-2: oklch(0.6 0.118 184.704);
-  --chart-3: oklch(0.398 0.07 227.392);
-  --chart-4: oklch(0.828 0.189 84.429);
-  --chart-5: oklch(0.769 0.188 70.08);
-  --sidebar: oklch(0.985 0 0);
-  --sidebar-foreground: oklch(0.141 0.005 285.823);
-  --sidebar-primary: oklch(0.606 0.25 292.717);
-  --sidebar-primary-foreground: oklch(0.969 0.016 293.756);
-  --sidebar-accent: oklch(0.967 0.001 286.375);
-  --sidebar-accent-foreground: oklch(0.21 0.006 285.885);
-  --sidebar-border: oklch(0.92 0.004 286.32);
-  --sidebar-ring: oklch(0.606 0.25 292.717);
+  /* ---- Surfaces: deep navy-black, cool, layered by elevation ---------- */
+  --bg: #070b12;          /* app canvas: near-black with a navy cast */
+  --surface: #0a0f19;     /* nav rail, secondary panes */
+  --panel: #0e141f;       /* cards, primary containers */
+  --raised: #131b28;      /* popovers, hovered rows */
+  --well: #182231;        /* inputs, pressed/active surfaces */
+
+  --line: #1e2a3a;        /* hairline dividers, card borders */
+  --line-strong: #2c3d52; /* visible separators, input outlines */
+
+  /* ---- Text tiers: off-white, cool ------------------------------------ */
+  --fg: #e8eff8;          /* primary text */
+  --fg-muted: #9db1c8;    /* secondary text, sublabels */
+  --fg-subtle: #7d93aa;   /* meta, captions, inactive */
+  --fg-faint: #3d4d61;    /* disabled, faint scaffolding */
+
+  /* ---- Signal: the ONE accent, reserved for risk / attention ---------- */
+  /* The keel warning-lamp. Amber pulls the eye against cool navy. Used for
+     escalation, focus rings, "needs you" indicators: never decoration. */
+  --signal: #f5b13c;
+  --signal-bright: #ffc862;
+  --signal-dim: #b6842d;
+
+  /* ---- Severity scale: calm -> alarm, the risk color language --------- */
+  /* Monotonic worry: teal (fine) -> lime -> amber (attention, == signal)
+     -> orange -> red (alarm). Reused for every severity in the product. */
+  --sev-nominal: #34b48f;   /*  0-24  on-track / informational */
+  --sev-low: #8fc46b;       /* 25-44  guarded */
+  --sev-elevated: #f5b13c;  /* 45-59  elevated  (the attention band) */
+  --sev-high: #ee8b47;      /* 60-79  high */
+  --sev-critical: #e85361;  /* 80-100 critical */
+
+  /* ---- Reasoning stage hues: low-chroma, distinct, never load-bearing - */
+  --stage-triage: #7c8aa0;
+  --stage-tool: #6f8cd6;
+  --stage-evidence: #55aecb;
+  --stage-trend: #46b39a;
+  --stage-feedback: #a98bd8;
+  --stage-materiality: #d3a55f;
+  --stage-decision: #c7d3e2;
+  --stage-correlation: #ce7ca6;
+
+  /* ---- Radius: crisp, an instrument is not soft ----------------------- */
+  --radius: 0.375rem;
+
+  /* ---- Typography families (self-hosted, no request to Google) ------------- */
+  --font-sans: 'Inter Variable', ui-sans-serif, system-ui, sans-serif;
+  --font-display: 'Space Grotesk Variable', 'Inter Variable', sans-serif;
+  --font-mono: 'JetBrains Mono Variable', ui-monospace, 'SF Mono', monospace;
+
+  /* ---- Chart pair: checked for color blindness and contrast on --panel --- */
+  --chart-on-time: #4f9fd6;
+  --chart-late: #d9702f;
 }
 
-.dark {
-  --background: oklch(0.141 0.005 285.823);
-  --foreground: oklch(0.985 0 0);
-  --card: oklch(0.21 0.006 285.885);
-  --card-foreground: oklch(0.985 0 0);
-  --popover: oklch(0.21 0.006 285.885);
-  --popover-foreground: oklch(0.985 0 0);
-  --primary: oklch(0.541 0.281 293.009);
-  --primary-foreground: oklch(0.969 0.016 293.756);
-  --secondary: oklch(0.274 0.006 286.033);
-  --secondary-foreground: oklch(0.985 0 0);
-  --muted: oklch(0.274 0.006 286.033);
-  --muted-foreground: oklch(0.705 0.015 286.067);
-  --accent: oklch(0.274 0.006 286.033);
-  --accent-foreground: oklch(0.985 0 0);
-  --destructive: oklch(0.704 0.191 22.216);
-  --border: oklch(1 0 0 / 10%);
-  --input: oklch(1 0 0 / 15%);
-  --ring: oklch(0.541 0.281 293.009);
-  --chart-1: oklch(0.488 0.243 264.376);
-  --chart-2: oklch(0.696 0.17 162.48);
-  --chart-3: oklch(0.769 0.188 70.08);
-  --chart-4: oklch(0.627 0.265 303.9);
-  --chart-5: oklch(0.645 0.246 16.439);
-  --sidebar: oklch(0.21 0.006 285.885);
-  --sidebar-foreground: oklch(0.985 0 0);
-  --sidebar-primary: oklch(0.541 0.281 293.009);
-  --sidebar-primary-foreground: oklch(0.969 0.016 293.756);
-  --sidebar-accent: oklch(0.274 0.006 286.033);
-  --sidebar-accent-foreground: oklch(0.985 0 0);
-  --sidebar-border: oklch(1 0 0 / 10%);
-  --sidebar-ring: oklch(0.541 0.281 293.009);
+
+/* =========================================================================
+   Tailwind theme: expose tokens as utilities (bg-panel, text-fg-muted,
+   text-signal, bg-sev-critical/12, font-mono, ...). @theme inline keeps the
+   utilities referencing the vars so nothing is baked at build time.
+   ========================================================================= */
+@theme inline {
+  /* surfaces */
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-panel: var(--panel);
+  --color-raised: var(--raised);
+  --color-well: var(--well);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+
+  /* text */
+  --color-fg: var(--fg);
+  --color-fg-muted: var(--fg-muted);
+  --color-fg-subtle: var(--fg-subtle);
+  --color-fg-faint: var(--fg-faint);
+
+  /* signal */
+  --color-signal: var(--signal);
+  --color-signal-bright: var(--signal-bright);
+  --color-signal-dim: var(--signal-dim);
+
+  /* severity */
+  --color-sev-nominal: var(--sev-nominal);
+  --color-sev-low: var(--sev-low);
+  --color-sev-elevated: var(--sev-elevated);
+  --color-sev-high: var(--sev-high);
+  --color-sev-critical: var(--sev-critical);
+
+  /* stages */
+  --color-stage-triage: var(--stage-triage);
+  --color-stage-tool: var(--stage-tool);
+  --color-stage-evidence: var(--stage-evidence);
+  --color-stage-trend: var(--stage-trend);
+  --color-stage-feedback: var(--stage-feedback);
+  --color-stage-materiality: var(--stage-materiality);
+  --color-stage-decision: var(--stage-decision);
+  --color-stage-correlation: var(--stage-correlation);
+
+  /* charts */
+  --color-chart-on-time: var(--chart-on-time);
+  --color-chart-late: var(--chart-late);
+
+  /* fonts */
+  --font-sans: var(--font-sans);
+  --font-display: var(--font-display);
+  --font-mono: var(--font-mono);
+
+  /* type scale: tuned for a dense-but-legible console */
+  --text-micro: 0.6875rem;   /* 11px : labels, kbd */
+  --text-micro--line-height: 1rem;
+  --text-xs: 0.75rem;        /* 12px : meta, table sub */
+  --text-xs--line-height: 1.05rem;
+  --text-sm: 0.8125rem;      /* 13px : dense body, table */
+  --text-sm--line-height: 1.25rem;
+  --text-base: 0.875rem;     /* 14px : body */
+  --text-base--line-height: 1.4rem;
+  --text-lg: 1rem;           /* 16px : sub-headings */
+  --text-lg--line-height: 1.4rem;
+  --text-xl: 1.1875rem;      /* 19px : panel titles */
+  --text-xl--line-height: 1.5rem;
+  --text-2xl: 1.5rem;        /* 24px : section titles */
+  --text-2xl--line-height: 1.75rem;
+  --text-3xl: 2rem;          /* 32px : stat numbers */
+  --text-3xl--line-height: 2.1rem;
+  --text-4xl: 2.75rem;       /* 44px : hero stat */
+  --text-4xl--line-height: 2.8rem;
+
+  /* radii */
+  --radius-sm: calc(var(--radius) - 2px);
+  --radius-md: var(--radius);
+  --radius-lg: calc(var(--radius) + 3px);
+  --radius-xl: calc(var(--radius) + 6px);
 }
 
+/* =========================================================================
+   Base
+   ========================================================================= */
 @layer base {
   * {
-    @apply border-border outline-ring/50;
+    @apply border-line;
   }
   body {
-    @apply bg-background text-foreground;
+    @apply bg-bg text-fg font-sans antialiased;
+    font-feature-settings: 'cv05', 'ss01';
+    -webkit-font-smoothing: antialiased;
+  }
+  /* Numbers are the product: mono defaults to tabular figures. */
+  .font-mono {
+    font-feature-settings: 'tnum', 'zero';
+    letter-spacing: -0.01em;
+  }
+  ::selection {
+    background: color-mix(in oklab, var(--signal) 30%, transparent);
+    color: var(--fg);
+  }
+  /* Instrument scrollbars: thin, quiet, out of the way */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--line-strong) transparent;
+  }
+  *::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  *::-webkit-scrollbar-thumb {
+    background: var(--line-strong);
+    border-radius: 999px;
+    border: 3px solid transparent;
+    background-clip: content-box;
+  }
+  *::-webkit-scrollbar-thumb:hover {
+    background: var(--fg-faint);
+    background-clip: content-box;
+  }
+  :focus-visible {
+    outline: 2px solid var(--signal);
+    outline-offset: 2px;
+    border-radius: 3px;
+  }
+}
+
+/* =========================================================================
+   Instrument utilities
+   ========================================================================= */
+@layer components {
+  /* Micro label: the terminal's field captions */
+  .label-micro {
+    font-family: var(--font-sans);
+    font-size: var(--text-micro);
+    line-height: 1;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--fg-subtle);
+  }
+  /* Section eyebrow above a title */
+  .eyebrow {
+    font-family: var(--font-mono);
+    font-size: var(--text-micro);
+    letter-spacing: 0.18em;
+    text-transform: uppercase;
+    color: var(--fg-subtle);
+  }
+  /* Keyboard hint chip */
+  .kbd {
+    font-family: var(--font-mono);
+    font-size: 0.6875rem;
+    line-height: 1;
+    padding: 0.2rem 0.35rem;
+    border-radius: 4px;
+    color: var(--fg-muted);
+    background: var(--well);
+    border: 1px solid var(--line-strong);
+    box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.35);
+  }
+}
+
+/* Assistant answers, rendered from Markdown */
+.answer > * + * {
+  margin-top: 0.75rem;
+}
+.answer strong {
+  font-weight: 600;
+  color: var(--fg);
+}
+.answer a {
+  color: var(--fg);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.answer ul,
+.answer ol {
+  padding-left: 1.25rem;
+  list-style: disc;
+}
+.answer ol {
+  list-style: decimal;
+}
+.answer li + li {
+  margin-top: 0.35rem;
+}
+.answer table {
+  display: block;
+  overflow-x: auto;
+  font-size: var(--text-sm);
+}
+.answer :is(th, td) {
+  padding: 0.35rem 0.75rem;
+  border: 1px solid var(--line);
+  text-align: left;
+}
+
+/* Attention pulse for the "needs you" dot */
+@keyframes keel-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    box-shadow: 0 0 0 0 color-mix(in oklab, var(--signal) 55%, transparent);
+  }
+  50% {
+    opacity: 0.65;
+    box-shadow: 0 0 0 4px color-mix(in oklab, var(--signal) 0%, transparent);
+  }
+}
+.animate-attention {
+  animation: keel-pulse 2.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-attention {
+    animation: none;
   }
 }
