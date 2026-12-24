@@ -93,7 +93,7 @@ export function KeelShell({ children }: { children: React.ReactNode }) {
 
       <aside className="sticky top-0 hidden h-screen w-56 shrink-0 flex-col border-r border-line bg-surface md:flex">
         <Link href="/portfolio" className="flex items-center gap-2.5 px-4 py-4">
-          <Image src={KeelLogo} alt="" className="size-7 invert" priority />
+          <Image src={KeelLogo} alt="" className="size-7 invert" priority unoptimized />
           <span className="font-display text-[0.95rem] font-bold tracking-[0.14em]">KEEL</span>
         </Link>
         <nav aria-label="Main" className="flex flex-1 flex-col gap-0.5 overflow-y-auto px-2.5 py-2">
@@ -128,7 +128,7 @@ export function KeelShell({ children }: { children: React.ReactNode }) {
         <header className="sticky top-0 z-20 border-b border-line bg-bg/90 backdrop-blur">
           <div className="flex h-12 items-center justify-between gap-3 px-4 md:px-8">
             <Link href="/portfolio" className="flex items-center gap-2 md:hidden">
-              <Image src={KeelLogo} alt="" className="size-6 invert" />
+              <Image src={KeelLogo} alt="" className="size-6 invert" unoptimized />
               <span className="font-display text-sm font-bold tracking-[0.14em]">KEEL</span>
             </Link>
             <button
