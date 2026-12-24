@@ -2,4 +2,6 @@ node_modules
 .next
 .env*
 tests
+vitest.config.ts
+eslint.config.mjs
 Dockerfile
