@@ -4,6 +4,9 @@ from typing import Any, Dict, List, Optional
 
 from repositories._base import BaseRepo
 
+# How long a judgment stands if no later pass revisits it.
+CURRENT_MAX_AGE_DAYS = 21
+
 RISK_DOMAINS = ("political", "tariff", "logistics", "schedule")
 FINDING_STATUSES = ("informational", "escalated", "auto_resolved")
 
@@ -162,39 +165,67 @@ class FindingsRepo(BaseRepo):
         """Convenience wrapper: everything one agent pass produced."""
         return self.list(monitor_run_id=monitor_run_id, limit=limit)
 
+    def list_current(
+        self,
+        run_id: Optional[int] = None,
+        shipment_id: Optional[str] = None,
+        max_age_days: int = CURRENT_MAX_AGE_DAYS,
+    ) -> List[Dict[str, Any]]:
+        """The newest judgment per shipment and domain, as of a run.
+
+        A pass does not always re-judge every domain (the web agents are
+        optional), so "what do we believe now" spans runs. Judgments older than
+        `max_age_days` relative to the newest finding have expired.
+        """
+        params: Dict[str, Any] = {"run_id": run_id, "shipment_id": shipment_id,
+                                  "age": f"-{int(max_age_days)} days"}
+        return self._fetch_all(
+            f"""
+            WITH seen AS (
+                SELECT * FROM finding_history
+                 WHERE (:run_id IS NULL OR monitor_run_id <= :run_id)
+            ), ranked AS (
+                SELECT *, ROW_NUMBER() OVER (
+                           PARTITION BY shipment_id, risk_domain
+                           ORDER BY datetime(created_at) DESC, id DESC) AS age_rank
+                  FROM seen
+                 WHERE datetime(created_at) >= datetime(
+                           (SELECT MAX(created_at) FROM seen), :age)
+            )
+            SELECT {_COLUMNS} FROM ranked
+             WHERE age_rank = 1 AND (:shipment_id IS NULL OR shipment_id = :shipment_id)
+             ORDER BY severity DESC, id DESC
+            """,
+            params,
+        )
+
     def latest_for_shipment(self, shipment_id: str) -> Optional[Dict[str, Any]]:
         """Returns the most recent finding for a shipment, or None."""
         rows = self.list(shipment_id=shipment_id, limit=1)
         return rows[0] if rows else None
 
-    def list_escalations(
-        self,
-        monitor_run_id: Optional[int] = None,
-        limit: int = 50,
-    ) -> List[Dict[str, Any]]:
-        """Returns escalated findings in queue order, most urgent first.
+    def list_escalations(self, limit: int = 50) -> List[Dict[str, Any]]:
+        """The human queue: current, escalated and not yet decided.
 
-        Args:
-            monitor_run_id: Restrict to one pass. None spans every run.
-            limit: Maximum rows to return.
+        Most urgent first. A finding leaves the queue when a person decides on
+        it or a later pass replaces it.
         """
-        sql = (
-            f"SELECT {_COLUMNS}, {_EFFECTIVE_PRIORITY} AS effective_priority "
-            f"FROM finding_history WHERE status = 'escalated'"
+        current = [f["id"] for f in self.list_current() if f["status"] == "escalated"]
+        if not current:
+            return []
+        marks = ",".join("?" * len(current))
+        return self._fetch_all(
+            f"""
+            SELECT {_COLUMNS}, {_EFFECTIVE_PRIORITY} AS effective_priority
+              FROM finding_history
+             WHERE id IN ({marks})
+               AND NOT EXISTS (SELECT 1 FROM human_feedback h
+                                WHERE h.finding_id = finding_history.id)
+             ORDER BY {_EFFECTIVE_PRIORITY} DESC, severity DESC, id DESC
+             LIMIT ?
+            """,
+            [*current, limit],
         )
-        params: List[Any] = []
-        if monitor_run_id is not None:
-            sql += " AND monitor_run_id = ?"
-            params.append(monitor_run_id)
-        sql += f"""
-            ORDER BY {_EFFECTIVE_PRIORITY} DESC,
-                     severity DESC,
-                     datetime(created_at) DESC,
-                     id DESC
-            LIMIT ?
-        """
-        params.append(limit)
-        return self._fetch_all(sql, params)
 
     def set_correlation_boost(self, finding_id: int, boost: int) -> int:
         """Sets a finding's correlation visibility bump.

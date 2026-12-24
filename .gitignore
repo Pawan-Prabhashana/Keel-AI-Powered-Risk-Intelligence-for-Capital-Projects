@@ -12,9 +12,11 @@ node_modules/
 .env
 *.log
 
-# Local database (rebuilt with `python setup_database.py`)
-keel.db
-*.db.bak
+# Local databases (rebuilt on first start)
+*.db
+*.db-wal
+*.db-shm
+*.bak
 
 # OS
 .DS_Store

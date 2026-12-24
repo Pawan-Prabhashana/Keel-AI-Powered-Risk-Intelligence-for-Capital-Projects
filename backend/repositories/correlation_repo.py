@@ -76,6 +76,10 @@ class CorrelationRepo(BaseRepo):
             (monitor_run_id,),
         )
 
+    def latest_run_id(self) -> Optional[int]:
+        """Returns the newest monitor run, whether or not it found groups."""
+        return self._fetch_scalar("SELECT MAX(id) FROM monitor_run")
+
     def delete_groups_for_run(self, monitor_run_id: int) -> int:
         """Removes a run's groups so it can be re-analysed cleanly.
 
