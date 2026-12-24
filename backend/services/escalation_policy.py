@@ -20,6 +20,7 @@ BRANCH ORDER (first match wins; most specific cause first):
        ... but new evidence voids that first (see suppression_is_void)
     1. A human already decided this domain      -> HUMAN_ALREADY_DECIDED
        ... unless there is new evidence         -> NEW_EVIDENCE_AFTER_OVERRIDE
+    1b. A human confirmed it and it is no worse -> HUMAN_ACKNOWLEDGED
     2. High stakes, but the numbers are guessed -> HEURISTIC_UNCERTAIN
     3. Material, at a new peak, accelerating    -> RECURRING_ACCELERATING
     3b. Learned downweight, borderline finding   -> FEEDBACK_DOWNWEIGHTED
@@ -55,6 +56,10 @@ CONFIDENCE_HIGH = 75
 # "at or near a new peak" for the accelerating-trend branch.
 NEAR_PEAK_MARGIN = 5
 
+# A confirmed risk has to get worse by more than this before the person who
+# confirmed it is asked again.
+ACKNOWLEDGED_MARGIN = 5
+
 # A heuristic finding's severity/confidence are inferred from keywords rather
 # than judged, so its confidence is capped at this value however high it
 # claims to be. Below CONFIDENCE_HIGH by design: we are guessing.
@@ -67,7 +72,8 @@ HEURISTIC_CONFIDENCE_CEILING = 60
 ESCALATE_PRIORITY_FLOOR = 50
 INFORM_PRIORITY_CEILING = 49
 
-# Priority starts at the finding's severity, then picks up these boosts.
+# Priority starts at the finding's severity. Each boost then closes this
+# percentage of the gap between the severity and 100.
 PRIORITY_MATERIAL_BOOST = 15        # it actually threatens this delivery
 PRIORITY_REPEATED_SLIP_BOOST = 10   # the date has moved more than once
 PRIORITY_ACCELERATING_BOOST = 10    # severity is at a new peak and climbing
@@ -174,6 +180,18 @@ def _prior_settlement(
     return sorted(settled, key=lambda r: (r.get("created_at") or "", r.get("finding_id") or 0))[-1]
 
 
+def _acknowledgement(
+    risk_domain: str,
+    human_reviews: List[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Returns the newest review of this domain if it confirmed the risk."""
+    reviews = [r for r in (human_reviews or []) if r.get("risk_domain") == risk_domain]
+    if not reviews:
+        return None
+    newest = max(reviews, key=lambda r: (r.get("created_at") or "", r.get("finding_id") or 0))
+    return newest if newest.get("decision") == "approved" else None
+
+
 def _has_new_evidence(
     severity: int,
     settlement: Dict[str, Any],
@@ -201,7 +219,7 @@ def _priority(
     flags: Dict[str, Any],
     confident: bool,
 ) -> int:
-    """Scores queue urgency: severity plus explainable boosts, then clamped.
+    """Scores queue urgency: severity raised by explainable boosts.
 
     Escalations are floored at ESCALATE_PRIORITY_FLOOR and informational items
     capped at INFORM_PRIORITY_CEILING, so an FYI can never outrank a decision
@@ -210,17 +228,20 @@ def _priority(
     if action == ACTION_AUTO_RESOLVE:
         return 0
 
-    score = severity
+    boost = 0
     if is_material:
-        score += PRIORITY_MATERIAL_BOOST
+        boost += PRIORITY_MATERIAL_BOOST
     if flags.get("repeated_slip"):
-        score += PRIORITY_REPEATED_SLIP_BOOST
+        boost += PRIORITY_REPEATED_SLIP_BOOST
     if flags.get("risk_accelerating"):
-        score += PRIORITY_ACCELERATING_BOOST
+        boost += PRIORITY_ACCELERATING_BOOST
     if flags.get("chronic"):
-        score += PRIORITY_CHRONIC_BOOST
+        boost += PRIORITY_CHRONIC_BOOST
     if not confident:
-        score += PRIORITY_UNCERTAINTY_BOOST
+        boost += PRIORITY_UNCERTAINTY_BOOST
+    # Each boost claims a share of the headroom left above the severity, so
+    # urgent findings stay ordered instead of all piling up at 100.
+    score = round(severity + (100 - severity) * boost / 100)
 
     if action == ACTION_ESCALATE:
         return max(ESCALATE_PRIORITY_FLOOR, min(100, score))
@@ -382,6 +403,27 @@ def decide(
             ),
             severity, is_material, flags, confident, inputs,
         )
+
+    # 1b. A human already confirmed this risk. They know; asking again every
+    #     pass teaches people to ignore the queue.
+    acknowledged = _acknowledgement(risk_domain, human_reviews)
+    if acknowledged:
+        accepted = _as_int(acknowledged.get("severity"))
+        slipped = any(
+            (slip.get("date") or "") > (acknowledged.get("created_at") or "")
+            for slip in (trends.get("slip_events") or [])
+        )
+        if severity <= accepted + ACKNOWLEDGED_MARGIN and not slipped:
+            return _decision(
+                ACTION_INFORM,
+                "HUMAN_ACKNOWLEDGED",
+                (
+                    f"A human confirmed this {risk_domain} risk at severity {accepted} and it "
+                    f"is no worse now (severity {severity}), so it stays on the report without "
+                    f"asking again."
+                ),
+                severity, is_material, flags, confident, inputs,
+            )
 
     # 2. High stakes on numbers we inferred rather than judged - ask, because
     #    we are guessing about something that matters.

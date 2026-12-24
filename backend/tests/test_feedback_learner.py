@@ -15,12 +15,10 @@ What has to hold:
     pytest tests/test_feedback_learner.py -v
 """
 
-import os
 import sqlite3
 
 import pytest
 
-from repositories import FeedbackRepo
 from services.escalation_policy import (
     ACTION_AUTO_RESOLVE,
     ACTION_ESCALATE,
@@ -46,22 +44,8 @@ from services.feedback_learner import (
 from services.memory_service import MemoryService
 from services.reasoning_recorder import FEEDBACK, build_chain
 
-BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SCHEMA = os.path.join(BACKEND_DIR, "sql", "schema_sqlite.sql")
-
 SHIPMENT = "123457"
 DOMAIN = "logistics"
-
-
-@pytest.fixture
-def db_path(tmp_path):
-    path = str(tmp_path / "keel_feedback_test.db")
-    conn = sqlite3.connect(path)
-    with open(SCHEMA, "r", encoding="utf-8") as f:
-        conn.executescript(f.read())
-    conn.commit()
-    conn.close()
-    return path
 
 
 @pytest.fixture
@@ -169,14 +153,24 @@ def test_two_corrections_harden_into_suppression(memory, learner):
     assert "severity rises above 60" in profile["rationale"]
 
 
-def test_an_override_that_did_not_flip_materiality_is_not_a_correction(memory, learner):
-    """Overriding without correcting materiality is a note, not a reversal."""
-    corrected_finding(memory, decision="overridden", corrected_is_material=None)
-    corrected_finding(memory, decision="overridden", corrected_is_material=None)
+def test_an_override_that_kept_materiality_is_not_a_correction(memory, learner):
+    """Overriding while still calling it material is a note, not a reversal."""
+    corrected_finding(memory, decision="overridden", corrected_is_material=1)
+    corrected_finding(memory, decision="overridden", corrected_is_material=1)
 
     profile = learner.profile(SHIPMENT, DOMAIN)
     assert profile["correction_count"] == 0
     assert profile["suggested_stance"] == STANCE_NEUTRAL
+
+
+def test_a_plain_override_flips_the_materiality_call(memory, learner):
+    """The console sends only "overridden"; that alone has to teach something."""
+    run_id = memory.start_run()
+    finding_id = memory.record_finding(run_id, SHIPMENT, DOMAIN, 60, 70, is_material=1)
+    result = memory.record_feedback(finding_id, "overridden")
+
+    assert result["corrected_is_material"] == 0
+    assert learner.profile(SHIPMENT, DOMAIN)["correction_count"] == 1
 
 
 def test_mixed_signals_downweight_gently(memory, learner):
@@ -519,4 +513,4 @@ def test_full_loop_records_feedback_then_changes_the_next_decision(memory, learn
     stored = memory.get_escalation_with_reasoning(finding_id)
     assert stored["status"] == "auto_resolved"
     assert stored["decision"]["reason_code"] == "FEEDBACK_SUPPRESSED"
-    assert memory.get_open_escalations(run_id=run_id) == []
+    assert memory.get_open_escalations() == []

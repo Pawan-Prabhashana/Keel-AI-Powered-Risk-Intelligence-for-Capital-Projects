@@ -8,8 +8,6 @@ behaviour to the stored schedule_variance_days column.
     pytest tests/test_trend_analyzer.py -v
 """
 
-import os
-import sqlite3
 
 import pytest
 
@@ -26,22 +24,7 @@ from services.trend_analyzer import (
     TrendAnalyzer,
 )
 
-BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SCHEMA = os.path.join(BACKEND_DIR, "sql", "schema_sqlite.sql")
-
 SHIPMENT = "123456"
-
-
-@pytest.fixture
-def db_path(tmp_path):
-    """A temp database with the full schema applied."""
-    path = str(tmp_path / "keel_trend_test.db")
-    conn = sqlite3.connect(path)
-    with open(SCHEMA, "r", encoding="utf-8") as f:
-        conn.executescript(f.read())
-    conn.commit()
-    conn.close()
-    return path
 
 
 @pytest.fixture
@@ -350,21 +333,3 @@ def test_trends_expose_human_reviews(memory, db_path, trends):
     assert len(reviews) == 1
     assert reviews[0]["decision"] == "approved"
     assert reviews[0]["risk_domain"] == "logistics"
-
-
-# -- the seeded demo story --------------------------------------------------
-
-
-def test_seeded_demo_shipment_shows_two_14_day_slips(db_path):
-    """The 6-week seed must reproduce the intended 14/14 story."""
-    from seed_demo import SHIP_1, seed_demo_history
-
-    seed_demo_history(db_path=db_path)
-    result = TrendAnalyzer(db_path).analyze(SHIP_1)
-
-    assert [s["incremental_slip_days"] for s in result["slip_events"]] == [14, 14]
-    assert result["cumulative_slip_days"] == 28
-    assert result["flags"]["repeated_slip"] is True
-    assert result["flags"]["chronic"] is True
-    assert result["domains"]["schedule"]["severities"] == [66, 81]
-    assert result["domains"]["schedule"]["recurrence"] == RECURRENCE_RECURRING

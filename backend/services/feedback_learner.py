@@ -27,9 +27,12 @@ ignoring a genuinely new material risk. The profile carries the baseline for
 that check; EscalationPolicy enforces it.
 """
 
+import logging
 from typing import Any, Dict, List, Optional
 
 from repositories import FeedbackRepo, FindingsRepo
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # BANDS - every number the learner depends on, in one tunable block.
@@ -136,7 +139,7 @@ class FeedbackLearner:
         try:
             rows = self.feedback.list_with_findings(shipment_id, domain)
         except Exception as e:
-            print(f"Error reading feedback for {shipment_id}/{domain}: {e}")
+            logger.exception(f"Error reading feedback for {shipment_id}/{domain}: {e}")
             return neutral_profile(shipment_id, domain)
 
         return self._build(shipment_id, domain, rows)
@@ -147,7 +150,7 @@ class FeedbackLearner:
         try:
             rows = self.feedback.list_with_findings(shipment_id)
         except Exception as e:
-            print(f"Error reading feedback for {shipment_id}: {e}")
+            logger.exception(f"Error reading feedback for {shipment_id}: {e}")
             return []
 
         by_domain: Dict[str, List[Dict[str, Any]]] = {}
@@ -169,7 +172,7 @@ class FeedbackLearner:
         try:
             rows = self.feedback.list_with_findings()
         except Exception as e:
-            print(f"Error reading feedback: {e}")
+            logger.exception(f"Error reading feedback: {e}")
             return []
 
         grouped: Dict[tuple, List[Dict[str, Any]]] = {}

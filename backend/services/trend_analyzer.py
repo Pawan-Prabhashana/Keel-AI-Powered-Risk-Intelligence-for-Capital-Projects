@@ -20,7 +20,7 @@ The two rules, in one sentence each:
                  peak and still climbing.
 """
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from repositories import FeedbackRepo, FindingsRepo
 
@@ -101,6 +101,7 @@ class TrendAnalyzer:
 
         domains = self._domain_trends(oldest_first)
         variance_series = self._variance_series(oldest_first)
+        variances = [v["variance_days"] for v in variance_series]
         slips = self._slip_events(variance_series)
         reviews = self._human_reviews(rows)
 
@@ -118,8 +119,8 @@ class TrendAnalyzer:
             "last_seen": oldest_first[-1]["created_at"],
             "domains": domains,
             "domains_seen": sorted(domains.keys()),
-            "baseline_variance_days": variance_series[0]["variance_days"] if variance_series else None,
-            "latest_variance_days": variance_series[-1]["variance_days"] if variance_series else None,
+            "baseline_variance_days": variances[0] if variances else None,
+            "latest_variance_days": variances[-1] if variances else None,
             "variance_observations": len(variance_series),
             "slip_events": slips,
             "slip_count": len(slips),

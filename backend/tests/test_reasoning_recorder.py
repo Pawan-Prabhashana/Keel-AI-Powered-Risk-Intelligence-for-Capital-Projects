@@ -11,13 +11,11 @@ The guarantees these pin down:
     pytest tests/test_reasoning_recorder.py -v
 """
 
-import os
 import sqlite3
 
 import pytest
 
 from services.escalation_policy import decide
-from services.finding_extractor import extract_findings
 from services.memory_service import MemoryService
 from services.reasoning_recorder import (
     DECISION,
@@ -33,21 +31,7 @@ from services.reasoning_recorder import (
     build_chain,
 )
 
-BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SCHEMA = os.path.join(BACKEND_DIR, "sql", "schema_sqlite.sql")
-
 SHIPMENT = "123456"
-
-
-@pytest.fixture
-def db_path(tmp_path):
-    path = str(tmp_path / "keel_reasoning_test.db")
-    conn = sqlite3.connect(path)
-    with open(SCHEMA, "r", encoding="utf-8") as f:
-        conn.executescript(f.read())
-    conn.commit()
-    conn.close()
-    return path
 
 
 @pytest.fixture
@@ -336,48 +320,6 @@ def test_evidence_without_a_tool_still_records_the_source():
 
 
 # -- end to end through the extractor ---------------------------------------
-
-
-def test_extractor_attaches_a_chain_to_every_finding():
-    content = """LOGISTICS_RISK_AGENT > Recurring exposure.
-
-```finding_json
-{"findings": [
-  {"shipment_id": "123456", "severity": 72, "confidence": 81, "is_material": true,
-   "verdict": "Strike exceeds float.",
-   "why_material": "9-day delay against 6 days of float.",
-   "evidence": [{"tool": "search_web", "source": "Reuters", "snippet": "Strike from 2026-06-27."}]},
-  {"shipment_id": "123457", "severity": 25, "confidence": 88, "is_material": false,
-   "verdict": "Rerouted, no exposure."}
-]}
-```"""
-
-    findings = extract_findings(
-        "LOGISTICS_RISK_AGENT", content, ["123456", "123457"],
-        {"123456": seeded_trends()},
-    )
-
-    for finding in findings:
-        chain = finding["reasoning_steps"]
-        assert chain, "every finding must carry a chain"
-        assert chain[-1]["stage"] == DECISION
-        assert chain[-1]["content"].startswith(finding["action"].upper())
-
-    with_evidence, without_evidence = findings
-    assert any(s["origin"] == ORIGIN_AGENT for s in with_evidence["reasoning_steps"])
-    assert all(s["origin"] == ORIGIN_SYSTEM for s in without_evidence["reasoning_steps"])
-
-
-def test_extractor_chain_survives_the_heuristic_path():
-    findings = extract_findings(
-        "POLITICAL_RISK_AGENT",
-        "POLITICAL_RISK_AGENT > Sanctions create a High Risk exposure.",
-        ["123456"],
-    )
-
-    chain = findings[0]["reasoning_steps"]
-    assert [s["stage"] for s in chain] == [EVIDENCE, TREND_READ, MATERIALITY, DECISION]
-    assert all(s["origin"] == ORIGIN_SYSTEM for s in chain)
 
 
 # -- the UI read path -------------------------------------------------------

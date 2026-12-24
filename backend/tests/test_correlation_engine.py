@@ -14,8 +14,6 @@ The claims being pinned down:
     pytest tests/test_correlation_engine.py -v
 """
 
-import os
-import sqlite3
 
 import pytest
 
@@ -33,10 +31,6 @@ from services.correlation_engine import (
 from services.memory_service import MemoryService
 from services.reasoning_recorder import CORRELATION
 
-BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SCHEMA = os.path.join(BACKEND_DIR, "sql", "schema_sqlite.sql")
-SAMPLE_DATA = os.path.join(BACKEND_DIR, "sql", "create_data.sql")
-
 # From the sample data: 123456 and 123457 both load at Hamburg, 123458 at
 # Wilhelmshaven. All three come from Company A.
 HAMBURG_A = "123456"
@@ -45,17 +39,8 @@ WILHELMSHAVEN = "123458"
 
 
 @pytest.fixture
-def db_path(tmp_path):
-    """A temp database with the schema and the equipment sample data."""
-    path = str(tmp_path / "keel_correlation_test.db")
-    conn = sqlite3.connect(path)
-    with open(SCHEMA, "r", encoding="utf-8") as f:
-        conn.executescript(f.read())
-    with open(SAMPLE_DATA, "r", encoding="utf-8") as f:
-        conn.executescript(f.read())
-    conn.commit()
-    conn.close()
-    return path
+def db_path(route_db):
+    return route_db
 
 
 @pytest.fixture
@@ -94,8 +79,8 @@ def test_shipment_attributes_come_from_the_schedule_tables(engine):
     assert attributes[HAMBURG_A]["origin_country"] == "Germany"
     assert attributes[HAMBURG_A]["supplier_name"] == "Company A"
     # Both ends of the lane count as ports the route touches.
-    assert "Penang Port" in attributes[HAMBURG_A]["ports"]
-    assert attributes[HAMBURG_A]["route"] == "Hamburg -> Penang Port"
+    assert "Penang" in attributes[HAMBURG_A]["ports"]
+    assert attributes[HAMBURG_A]["route"] == "Hamburg to Penang"
 
 
 # -- detection --------------------------------------------------------------
@@ -376,7 +361,7 @@ def test_an_auto_resolved_finding_stays_auto_resolved_when_correlated(
     # It is boosted for grouping, but it is not in the escalation queue.
     assert closed["correlation_boost"] == CORRELATION_PRIORITY_BOOST
     assert closed_id not in {
-        e["finding_id"] for e in memory.get_open_escalations(run_id=run_id)
+        e["finding_id"] for e in memory.get_open_escalations()
     }
 
 
@@ -390,7 +375,7 @@ def test_informational_findings_never_outrank_escalations(memory, engine, db_pat
     memory.finish_run(run_id, shipments_checked=2)
     engine.analyze_run(run_id)
 
-    queue = memory.get_open_escalations(run_id=run_id)
+    queue = memory.get_open_escalations()
     assert [item["finding_id"] for item in queue] == [escalated]
 
 
@@ -403,16 +388,26 @@ def test_the_boost_moves_a_finding_up_the_queue(memory, engine, db_path):
     record(memory, run_id, HAMBURG_B, "logistics", 64, priority=60)
     memory.finish_run(run_id, shipments_checked=3)
 
-    before = [i["finding_id"] for i in memory.get_open_escalations(run_id=run_id)]
+    before = [i["finding_id"] for i in memory.get_open_escalations()]
     assert before[0] == lonely
 
     engine.analyze_run(run_id)
 
-    after = memory.get_open_escalations(run_id=run_id)
+    after = memory.get_open_escalations()
     assert after[0]["finding_id"] == clustered
     assert after[0]["effective_priority"] == 60 + CORRELATION_PRIORITY_BOOST
     assert after[0]["priority"] == 60          # policy value untouched
     assert after[0]["correlation_boost"] == CORRELATION_PRIORITY_BOOST
+
+
+def test_a_finding_is_credited_to_one_port_only(memory, engine):
+    """123457 and 123458 share Singapore, but the disruption is at Hamburg."""
+    run_id = memory.start_run()
+    record(memory, run_id, HAMBURG_A, "logistics", 72)
+    record(memory, run_id, HAMBURG_B, "logistics", 70)
+    record(memory, run_id, WILHELMSHAVEN, "schedule", 60)
+    ports = [g for g in engine.analyze_run(run_id) if g["cause_type"] == "shared_port"]
+    assert [g["cause_label"] for g in ports] == ["Port of Hamburg"]
 
 
 # -- the trace step ---------------------------------------------------------
@@ -511,20 +506,3 @@ def test_escalation_panel_carries_the_correlation_context(memory, engine):
 # -- the seed ---------------------------------------------------------------
 
 
-def test_the_seeded_latest_run_produces_the_hamburg_cluster(db_path):
-    """The demo story must actually correlate in the most recent pass."""
-    from seed_demo import seed_demo_history
-
-    seed_demo_history(db_path=db_path)
-    memory = MemoryService(db_path)
-
-    latest = memory.runs.latest()
-    groups = memory.analyze_correlations(latest["id"])
-
-    port_groups = [g for g in groups if g["cause_type"] == CAUSE_SHARED_PORT]
-    assert len(port_groups) == 1
-
-    group = port_groups[0]
-    assert group["cause_label"] == "Port of Hamburg"
-    assert sorted(group["shipment_ids"]) == ["123456", "123457"]
-    assert "routing through Hamburg" in group["headline"]

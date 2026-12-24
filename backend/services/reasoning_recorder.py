@@ -23,9 +23,12 @@ Two rules the rest of the system depends on:
     went and found.
 """
 
+import logging
 from typing import Any, Dict, List, Optional
 
 from repositories.reasoning_repo import ReasoningRepo
+
+logger = logging.getLogger(__name__)
 
 # --- stage vocabulary ------------------------------------------------------
 # Small and fixed, so the UI can style and group on it. Listed in the order a
@@ -170,7 +173,7 @@ class ReasoningRecorder:
                 )
             return len(self.steps)
         except Exception as e:
-            print(f"Error writing reasoning trace for finding {self.finding_id}: {e}")
+            logger.exception(f"Error writing reasoning trace for finding {self.finding_id}: {e}")
             return 0
 
 
@@ -203,7 +206,8 @@ def trend_read_step(trends: Optional[Dict[str, Any]], risk_domain: str) -> Optio
         moves = "; ".join(
             f"+{s['incremental_slip_days']}d on {(s.get('date') or '')[:10]}" for s in slips
         )
-        parts.append(f"Schedule slips: {moves} ({trends.get('cumulative_slip_days', 0)}d cumulative).")
+        total = trends.get("cumulative_slip_days", 0)
+        parts.append(f"Schedule slips: {moves} ({total}d cumulative).")
     else:
         parts.append("No schedule slip recorded.")
 
@@ -271,6 +275,7 @@ def materiality_step(
     finding: Dict[str, Any],
     trends: Optional[Dict[str, Any]] = None,
     why_material: Optional[str] = None,
+    origin: str = ORIGIN_AGENT,
 ) -> Dict[str, Any]:
     """States the materiality call and what it rests on.
 
@@ -287,7 +292,7 @@ def materiality_step(
             "content": f"{verdict} to this delivery: {_clean(why_material)}",
             "tool_used": None,
             "confidence_at_step": finding.get("confidence"),
-            "origin": ORIGIN_AGENT,
+            "origin": origin,
         }
 
     latest_variance = (trends or {}).get("latest_variance_days")
@@ -399,7 +404,11 @@ def fallback_evidence_step(finding: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def agent_evidence_steps(evidence: Any, confidence: Optional[int] = None) -> List[Dict[str, Any]]:
+def agent_evidence_steps(
+    evidence: Any,
+    confidence: Optional[int] = None,
+    origin: str = ORIGIN_AGENT,
+) -> List[Dict[str, Any]]:
     """Converts an agent's optional `evidence` array into trace steps.
 
     Each entry may carry tool, source (url or publication) and snippet. A
@@ -427,10 +436,13 @@ def agent_evidence_steps(evidence: Any, confidence: Optional[int] = None) -> Lis
             tools_seen.append(tool)
             steps.append({
                 "stage": TOOL_SELECTED,
-                "content": f"Agent used {tool} to gather evidence for this judgment.",
+                "content": (
+                    f"{'Agent' if origin == ORIGIN_AGENT else 'Keel'} used {tool} to "
+                    f"gather evidence for this judgment."
+                ),
                 "tool_used": tool,
                 "confidence_at_step": None,
-                "origin": ORIGIN_AGENT,
+                "origin": origin,
             })
 
         content = snippet or "(no snippet supplied)"
@@ -441,7 +453,7 @@ def agent_evidence_steps(evidence: Any, confidence: Optional[int] = None) -> Lis
             "content": content,
             "tool_used": tool,
             "confidence_at_step": confidence,
-            "origin": ORIGIN_AGENT,
+            "origin": origin,
         })
 
     return steps
@@ -454,6 +466,7 @@ def build_chain(
     evidence: Any = None,
     why_material: Optional[str] = None,
     adjustment_profile: Optional[Dict[str, Any]] = None,
+    evidence_origin: str = ORIGIN_AGENT,
 ) -> List[Dict[str, Any]]:
     """Assembles the full system-side chain for one finding.
 
@@ -466,7 +479,8 @@ def build_chain(
     """
     steps: List[Dict[str, Any]] = []
 
-    evidence_steps = agent_evidence_steps(evidence, finding.get("confidence"))
+    evidence_steps = agent_evidence_steps(
+        evidence, finding.get("confidence"), evidence_origin)
     steps.extend(evidence_steps or [fallback_evidence_step(finding)])
 
     trend_step = trend_read_step(trends, finding.get("risk_domain"))
@@ -488,6 +502,6 @@ def build_chain(
     if learned:
         steps.append(learned)
 
-    steps.append(materiality_step(finding, trends, why_material))
+    steps.append(materiality_step(finding, trends, why_material, evidence_origin))
     steps.append(decision_step(decision))
     return steps

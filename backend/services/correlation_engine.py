@@ -27,12 +27,14 @@ is group findings and raise their position in the queue a human already works
 through, by a bounded amount, recorded in the trace.
 """
 
+import logging
 from typing import Any, Dict, List, Optional
 
-from repositories import CorrelationRepo, FindingsRepo
+from repositories import CorrelationRepo, FindingsRepo, PortfolioRepo
 from repositories.reasoning_repo import ReasoningRepo
 from services.reasoning_recorder import CORRELATION, correlation_step
-from utils import db as _db
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # BANDS - every number the engine depends on, in one tunable block.
@@ -68,37 +70,6 @@ RELEVANT_DOMAINS = {
     CAUSE_SHARED_SUPPLIER: ("schedule",),
     CAUSE_SHARED_COUNTRY: ("political", "tariff"),
 }
-
-# Shipment attributes. Origin country is taken from the shipping port rather
-# than dim_manufacturing_location: the sample data holds several unrelated
-# manufacturing addresses per item, while the shipping port is consistent.
-SHIPMENT_ATTRIBUTES_QUERY = """
-SELECT DISTINCT
-    eq.equipment_code,
-    s.supplier_name,
-    s.supplier_number,
-    li.shipping_port,
-    li.receiving_port
-FROM dim_equipment eq
-LEFT JOIN dim_logistics_info li ON li.equipment_id = eq.equipment_id
-LEFT JOIN dim_supplier s       ON s.supplier_id = li.supplier_id
-ORDER BY eq.equipment_code
-"""
-
-
-def _port_name(port: Optional[str]) -> Optional[str]:
-    """Normalises "Hamburg, Germany" to "Hamburg"."""
-    if not port:
-        return None
-    return port.split(",")[0].strip() or None
-
-
-def _country(port: Optional[str]) -> Optional[str]:
-    """Pulls the country out of a "City, Country" port string."""
-    if not port or "," not in port:
-        return None
-    return port.split(",")[-1].strip() or None
-
 
 def _plural(count: int, noun: str) -> str:
     """"1 shipment" / "3 shipments"."""
@@ -157,35 +128,19 @@ class CorrelationEngine:
 
     def shipment_attributes(self) -> Dict[str, Dict[str, Any]]:
         """Returns {shipment_id: {supplier, ports, route, country}}.
-
-        Read straight from the schedule tables the schedule plugin exposes,
-        without the Semantic Kernel dependency.
         """
         attributes: Dict[str, Dict[str, Any]] = {}
-        conn = _db.connect(self.connection_string)
-        try:
-            for row in conn.execute(SHIPMENT_ATTRIBUTES_QUERY).fetchall():
-                code = str(row["equipment_code"])
-                if code in attributes:
-                    continue
-
-                origin = _port_name(row["shipping_port"])
-                destination = _port_name(row["receiving_port"])
-                attributes[code] = {
-                    "shipment_id": code,
-                    "supplier_name": row["supplier_name"],
-                    "supplier_number": row["supplier_number"],
-                    "origin_port": origin,
-                    "destination_port": destination,
-                    "ports": [p for p in (origin, destination) if p],
-                    "route": f"{origin} -> {destination}" if origin and destination else None,
-                    "origin_country": _country(row["shipping_port"]),
-                }
-        except Exception as e:
-            print(f"Error reading shipment attributes: {e}")
-        finally:
-            conn.close()
-
+        for row in PortfolioRepo(self.connection_string).shipments():
+            origin, destination = row["origin_port"], row["destination_port"]
+            attributes[row["id"]] = {
+                "shipment_id": row["id"],
+                "supplier_name": row["supplier_name"],
+                "origin_port": origin,
+                "destination_port": destination,
+                "ports": [origin, destination],
+                "route": f"{origin} to {destination}",
+                "origin_country": row["supplier_country"],
+            }
         return attributes
 
     # -- clustering ---------------------------------------------------------
@@ -249,7 +204,7 @@ class CorrelationEngine:
         }[cause_type]
 
         return (
-            f"{phrasing} ({ids}) are showing {dominant_domain} risk in the same run, "
+            f"{phrasing} ({ids}) are showing {dominant_domain} risk at the same time, "
             f"peaking at severity {max_severity}."
         )
 
@@ -308,7 +263,7 @@ class CorrelationEngine:
         Returns:
             Group payloads, most severe first.
         """
-        findings = self.findings.list_for_run(run_id, limit=500)
+        findings = self.findings.list_current(run_id=run_id)
         if not findings:
             return []
 
@@ -324,6 +279,20 @@ class CorrelationEngine:
             CAUSE_SHARED_COUNTRY: self._cluster(
                 CAUSE_SHARED_COUNTRY, findings, lambda a: [a["origin_country"]], attributes),
         }
+
+        # A route touches two ports, but one disruption happens at one of them.
+        # Credit each finding to the port most of its peers share.
+        ports, claimed = {}, set()
+        for key, members in sorted(
+            buckets[CAUSE_SHARED_PORT].items(),
+            key=lambda kv: (-len({m["shipment_id"] for m in kv[1]}),
+                            -max(m["severity"] for m in kv[1]), kv[0]),
+        ):
+            members = [m for m in members if m["id"] not in claimed]
+            if len({m["shipment_id"] for m in members}) >= MIN_GROUP_SIZE:
+                claimed.update(m["id"] for m in members)
+                ports[key] = members
+        buckets[CAUSE_SHARED_PORT] = ports
 
         groups = []
         for cause_type, keyed in buckets.items():
@@ -350,7 +319,7 @@ class CorrelationEngine:
         try:
             groups = self.detect(run_id)
         except Exception as e:
-            print(f"Error detecting correlations for run {run_id}: {e}")
+            logger.exception(f"Error detecting correlations for run {run_id}: {e}")
             return []
 
         try:
@@ -358,7 +327,7 @@ class CorrelationEngine:
             # boosts go too, so a shipment that drops out of a cluster stops
             # being promoted in the queue.
             self.correlations.delete_groups_for_run(run_id)
-            self.findings.clear_correlation_boosts(run_id)
+            self.findings.clear_correlation_boosts()
 
             for group in groups:
                 group_id = self.correlations.create_group(
@@ -377,13 +346,13 @@ class CorrelationEngine:
 
             self._apply_visibility_boost(groups)
 
-            print(
+            logger.debug(
                 f"[correlation] run {run_id}: {len(groups)} group(s) "
                 + ", ".join(f"{g['cause_label']} x{g['shipment_count']}" for g in groups)
             )
             return groups
         except Exception as e:
-            print(f"Error persisting correlations for run {run_id}: {e}")
+            logger.exception(f"Error persisting correlations for run {run_id}: {e}")
             return []
 
     def _apply_visibility_boost(self, groups: List[Dict[str, Any]]) -> int:
@@ -404,13 +373,13 @@ class CorrelationEngine:
                     )
                     boosted += 1
                 except Exception as e:
-                    print(f"Error boosting finding {finding_id}: {e}")
+                    logger.exception(f"Error boosting finding {finding_id}: {e}")
                     continue
 
                 try:
                     self._record_correlation_step(finding_id, group)
                 except Exception as e:
-                    print(f"Error tracing correlation for finding {finding_id}: {e}")
+                    logger.exception(f"Error tracing correlation for finding {finding_id}: {e}")
         return boosted
 
     def _record_correlation_step(self, finding_id: int, group: Dict[str, Any]):

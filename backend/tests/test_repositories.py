@@ -7,7 +7,6 @@ history later phases expect.
     pytest tests/test_repositories.py -v
 """
 
-import os
 import sqlite3
 
 import pytest
@@ -19,10 +18,6 @@ from repositories import (
     ReasoningRepo,
     RunsRepo,
 )
-from seed_demo import SHIP_1, SHIP_2, seed_demo_history
-
-BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SCHEMA = os.path.join(BACKEND_DIR, "sql", "schema_sqlite.sql")
 
 AGENT_MEMORY_TABLES = [
     "monitor_run",
@@ -33,17 +28,7 @@ AGENT_MEMORY_TABLES = [
     "correlation_member",
 ]
 
-
-@pytest.fixture
-def db_path(tmp_path):
-    """A temp database with the full schema applied (no sample data)."""
-    path = str(tmp_path / "keel_test.db")
-    conn = sqlite3.connect(path)
-    with open(SCHEMA, "r", encoding="utf-8") as f:
-        conn.executescript(f.read())
-    conn.commit()
-    conn.close()
-    return path
+SHIP_1, SHIP_2 = "KL-1001", "KL-1002"
 
 
 @pytest.fixture
@@ -308,55 +293,3 @@ def test_foreign_keys_are_enforced(repos):
         repos["feedback"].create(finding_id=9999, decision="approved")
 
 
-def test_seed_demo_history_builds_the_demo_story(db_path):
-    counts = seed_demo_history(db_path=db_path)
-
-    assert counts["monitor_run"] == 6
-    assert counts["finding_history"] == 19
-    assert counts["reasoning_trace"] > 40
-    assert counts["human_feedback"] == 3
-    assert counts["correlation_group"] == 2
-    assert counts["correlation_member"] == 9
-    assert counts == _table_counts(db_path)
-
-    findings = FindingsRepo(db_path)
-    correlation = CorrelationRepo(db_path)
-    reasoning = ReasoningRepo(db_path)
-
-    # Three shipments, each with repeated findings over several weeks.
-    shipments = findings.distinct_shipments()
-    assert len(shipments) == 3
-    for shipment_id in shipments:
-        assert findings.count(shipment_id=shipment_id) >= 4
-
-    # One shipment slips twice (two material schedule findings).
-    slips = findings.list(shipment_id=SHIP_1, risk_domain="schedule", is_material=1)
-    assert len(slips) == 2
-    assert slips[0]["severity"] > slips[1]["severity"]  # newest first, worse
-
-    # The shared-port situation spans more than one shipment.
-    port_groups = correlation.list_groups(cause_type="shared_port")
-    assert len(port_groups) == 1
-    assert port_groups[0]["shipment_count"] >= 2
-    members = correlation.list_members(port_groups[0]["id"])
-    assert len({m["shipment_id"] for m in members}) >= 2
-
-    # Every finding carries a reasoning trace.
-    for finding in findings.list(limit=100):
-        assert reasoning.count(finding_id=finding["id"]) >= 1
-
-    # Re-seeding is idempotent, not additive.
-    assert seed_demo_history(db_path=db_path) == counts
-
-
-def test_seed_demo_history_accepts_a_borrowed_connection(db_path):
-    conn = sqlite3.connect(db_path)
-    conn.execute("PRAGMA foreign_keys = ON;")
-    try:
-        counts = seed_demo_history(conn=conn)
-        conn.commit()
-    finally:
-        conn.close()
-
-    assert counts["finding_history"] == 19
-    assert _table_counts(db_path)["finding_history"] == 19

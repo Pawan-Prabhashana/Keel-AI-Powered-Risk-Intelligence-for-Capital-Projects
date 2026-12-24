@@ -112,7 +112,8 @@ def test_high_confidence_but_accelerating_new_peak_escalates():
     assert decision["action"] == ACTION_ESCALATE
     assert decision["reason_code"] == "RECURRING_ACCELERATING"
     assert "still climbing" in decision["rationale"]
-    assert decision["priority"] == 100  # 81 + material + slip + accelerating + chronic
+    # Four boosts worth 40% of the 19 points between 81 and 100.
+    assert decision["priority"] == 89
 
 
 def test_low_severity_high_confidence_not_material_auto_resolves():
@@ -463,3 +464,40 @@ def test_explicit_human_reviews_argument_wins():
         human_reviews=[override_review(severity=60)],
     )
     assert decision["reason_code"] == "HUMAN_ALREADY_DECIDED"
+
+
+# -- a risk somebody already confirmed --------------------------------------
+
+
+def approval(severity=60, created_at="2026-07-09 09:00:00"):
+    return override_review(severity=severity, created_at=created_at, decision="approved",
+                           corrected_is_material=None)
+
+
+def test_a_confirmed_risk_that_is_no_worse_is_not_raised_again():
+    decision = decide(
+        finding(severity=62, confidence=60, is_material=1), trends(reviews=[approval(60)]))
+    assert decision["action"] == ACTION_INFORM
+    assert decision["reason_code"] == "HUMAN_ACKNOWLEDGED"
+
+
+def test_a_confirmed_risk_that_got_worse_is_raised_again():
+    decision = decide(
+        finding(severity=75, confidence=60, is_material=1), trends(reviews=[approval(60)]))
+    assert decision["action"] == ACTION_ESCALATE
+
+
+def test_a_confirmed_risk_is_raised_again_after_a_new_slip():
+    decision = decide(
+        finding(severity=60, confidence=60, is_material=1),
+        trends(reviews=[approval(60)], slips=[{"date": "2026-07-20 06:00:00"}]))
+    assert decision["action"] == ACTION_ESCALATE
+
+
+def test_urgent_escalations_keep_their_order():
+    flags = {"repeated_slip": True, "risk_accelerating": True, "chronic": True}
+    scores = [
+        decide(finding(severity=s, confidence=60, is_material=1), trends(flags=flags))["priority"]
+        for s in (65, 80, 95)
+    ]
+    assert scores == sorted(set(scores)) and scores[-1] <= 100

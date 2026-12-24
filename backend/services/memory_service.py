@@ -13,21 +13,17 @@ Everything here is plain SQLite through the repositories - no LLM calls - so
 the memory path can be exercised in a dry run.
 """
 
+import logging
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from repositories import FeedbackRepo, FindingsRepo, ReasoningRepo, RunsRepo
 from services.correlation_engine import CorrelationEngine
 from services.feedback_learner import FeedbackLearner
+from services.reasoning_recorder import ReasoningRecorder
 from services.trend_analyzer import TrendAnalyzer
 
-# Agent name -> risk_domain, so managers can map a responding agent to a row.
-AGENT_RISK_DOMAINS = {
-    "POLITICAL_RISK_AGENT": "political",
-    "TARIFF_RISK_AGENT": "tariff",
-    "LOGISTICS_RISK_AGENT": "logistics",
-    "SCHEDULER_AGENT": "schedule",
-}
+logger = logging.getLogger(__name__)
 
 # Fields handed back to agents; keeps verdicts readable in a prompt.
 _VERDICT_PREVIEW_CHARS = 400
@@ -59,10 +55,11 @@ class MemoryService:
 
     # -- run lifecycle ------------------------------------------------------
 
-    def start_run(self, notes: Optional[str] = None) -> int:
+    def start_run(self, notes: Optional[str] = None, started_at: Optional[str] = None) -> int:
         """Opens a monitor_run row and returns its id."""
-        run_id = self.runs.create(status="running", notes=notes)
-        print(f"[memory] monitor_run {run_id} started")
+        run_id = self.runs.create(
+            status="running", notes=notes, started_at=started_at, created_at=started_at)
+        logger.info(f"[memory] monitor_run {run_id} started")
         return run_id
 
     def finish_run(
@@ -72,6 +69,7 @@ class MemoryService:
         items_promoted: Optional[int] = None,
         status: str = "complete",
         notes: Optional[str] = None,
+        finished_at: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Closes a run and returns the finished row.
 
@@ -88,9 +86,10 @@ class MemoryService:
             shipments_checked=shipments_checked,
             items_promoted=items_promoted,
             notes=notes,
+            finished_at=finished_at,
         )
         run = self.runs.get(run_id)
-        print(
+        logger.info(
             f"[memory] monitor_run {run_id} {status} "
             f"(checked={run['shipments_checked']}, promoted={run['items_promoted']})"
         )
@@ -309,8 +308,10 @@ class MemoryService:
         escalation_reason: Optional[str] = None,
         escalation_rationale: Optional[str] = None,
         escalation_priority: int = 0,
+        reasoning_steps: Optional[List[Dict[str, Any]]] = None,
+        created_at: Optional[str] = None,
     ) -> int:
-        """Persists one agent judgment and returns the finding id.
+        """Persists one judgment with its reasoning and returns the finding id.
 
         Args:
             schedule_variance_days: Forecast-minus-planned days at the time of
@@ -333,67 +334,27 @@ class MemoryService:
             escalation_reason=escalation_reason,
             escalation_rationale=escalation_rationale,
             escalation_priority=escalation_priority,
+            created_at=created_at,
         )
-        print(
+        if reasoning_steps:
+            ReasoningRecorder(finding_id).extend(reasoning_steps).flush(
+                connection_string=self.connection_string)
+        logger.debug(
             f"[memory] finding {finding_id} recorded: {shipment_id}/{risk_domain} "
             f"sev={severity} conf={confidence} material={int(bool(is_material))} status={status}"
         )
         return finding_id
 
-    def record_findings(self, run_id: Optional[int], findings: List[Dict[str, Any]]) -> List[int]:
-        """Persists a batch of judgments; returns the new finding ids.
-
-        Args:
-            findings: Dicts shaped like record_finding's keyword arguments
-                (shipment_id, risk_domain, severity, confidence, verdict_text,
-                is_material, status).
-        """
-        return [
-            self.record_finding(
-                run_id=run_id,
-                shipment_id=f["shipment_id"],
-                risk_domain=f["risk_domain"],
-                severity=f.get("severity", 0),
-                confidence=f.get("confidence", 0),
-                verdict_text=f.get("verdict_text"),
-                is_material=f.get("is_material", 0),
-                status=f.get("status", "informational"),
-                schedule_variance_days=f.get("schedule_variance_days"),
-                escalation_reason=f.get("escalation_reason"),
-                escalation_rationale=f.get("escalation_rationale"),
-                escalation_priority=f.get("escalation_priority", 0),
-            )
-            for f in findings
-        ]
-
     # -- the human's queue --------------------------------------------------
 
-    def get_open_escalations(
-        self,
-        run_id: Optional[int] = None,
-        latest_run_only: bool = True,
-        limit: int = 50,
-    ) -> List[Dict[str, Any]]:
+    def get_open_escalations(self, limit: int = 50) -> List[Dict[str, Any]]:
         """Returns the findings awaiting a human decision, most urgent first.
 
-        This is the approval queue: everything the escalation policy sent to a
-        human, ordered by priority, each carrying the reason code and the
-        one-sentence rationale for why it needs a decision.
-
-        Args:
-            run_id: Restrict to a specific pass.
-            latest_run_only: When no run_id is given, limit to the most recent
-                run (the default). Set False to see every open escalation.
-            limit: Maximum items to return.
+        Each carries the policy's reason code and the one-sentence rationale
+        for why it needs a decision.
         """
-        if run_id is None and latest_run_only:
-            latest = self.runs.latest()
-            if not latest:
-                return []
-            run_id = latest["id"]
-
         queue = []
-        for row in self.findings.list_escalations(monitor_run_id=run_id, limit=limit):
+        for row in self.findings.list_escalations(limit=limit):
             queue.append({
                 "finding_id": row["id"],
                 "shipment_id": row["shipment_id"],
@@ -424,6 +385,7 @@ class MemoryService:
         decision: str,
         reviewer_note: Optional[str] = None,
         corrected_is_material: Optional[int] = None,
+        created_at: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """Records a human's decision on a finding and returns the new state.
 
@@ -440,16 +402,22 @@ class MemoryService:
         """
         finding = self.findings.get(finding_id)
         if not finding:
-            print(f"Cannot record feedback: finding {finding_id} not found")
+            logger.info(f"Cannot record feedback: finding {finding_id} not found")
             return None
+
+        # Overriding means the reviewer disagrees with the materiality call, so
+        # an override that does not say otherwise flips it.
+        if decision == "overridden" and corrected_is_material is None:
+            corrected_is_material = 0 if finding["is_material"] else 1
 
         feedback_id = self.feedback.create(
             finding_id=finding_id,
             decision=decision,
             reviewer_note=reviewer_note,
             corrected_is_material=corrected_is_material,
+            created_at=created_at,
         )
-        print(
+        logger.info(
             f"[memory] feedback {feedback_id} recorded: finding {finding_id} "
             f"{decision} (corrected_is_material={corrected_is_material})"
         )
@@ -497,6 +465,20 @@ class MemoryService:
             "by_stance": by_stance,
             "profiles": profiles,
         }
+
+    def get_review_agreement(self) -> List[Dict[str, Any]]:
+        """How often reviewers agreed with Keel, by how sure Keel was.
+
+        If confidence means anything, agreement should rise with it.
+        """
+        bands = [(0, 59, "Below 60"), (60, 74, "60 to 74"), (75, 100, "75 and up")]
+        rows = self.feedback.list_with_findings(limit=10_000)
+        out = []
+        for low, high, label in bands:
+            reviewed = [r for r in rows if low <= r["confidence"] <= high]
+            agreed = sum(1 for r in reviewed if r["decision"] == "approved")
+            out.append({"band": label, "reviewed": len(reviewed), "agreed": agreed})
+        return out
 
     # -- cross-shipment correlation -----------------------------------------
 
@@ -552,7 +534,7 @@ class MemoryService:
             }
 
         groups = self.get_correlation_groups(run["id"])
-        escalations = self.get_open_escalations(run_id=run["id"])
+        escalations = self.get_open_escalations()
         correlated_shipments = sorted({
             shipment_id for group in groups for shipment_id in group["shipment_ids"]
         })
