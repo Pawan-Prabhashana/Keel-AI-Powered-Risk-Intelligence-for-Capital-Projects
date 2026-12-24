@@ -5,6 +5,7 @@ schema the LLM sees and validates whatever it sends back.
 """
 
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Literal, Optional, Type
 
@@ -16,6 +17,28 @@ from services.memory_service import MemoryService
 from services.precedents import PrecedentIndex
 
 logger = logging.getLogger(__name__)
+
+
+MONEY = re.compile(r"cost|saving|net_benefit")
+CHANCE = re.compile(r"^p_|^chance_")
+# Inputs and prices, which are exact.
+EXACT = {"cost", "budget", "delay_cost_per_day_usd"}
+
+
+def rounded(value: Any, key: str = "") -> Any:
+    """Rounds simulated figures to a precision the simulation can support."""
+    if isinstance(value, dict):
+        return {k: rounded(v, k) for k, v in value.items()}
+    if isinstance(value, list):
+        return [rounded(v, key) for v in value]
+    if not isinstance(value, float) or key in EXACT:
+        return value
+    if CHANCE.search(key):
+        # A simulated near-certainty is not a certainty.
+        return min(max(round(value, 2), 0.01), 0.99) if 0 < value < 1 else value
+    if MONEY.search(key):
+        return int(round(value, -3 if abs(value) >= 10_000 else -2))
+    return round(value) if key == "expected_days_late" else value
 
 
 class NoInput(BaseModel):
@@ -96,7 +119,7 @@ class Toolbox:
         if tool is None:
             return {"error": f"There is no tool called {name}."}
         try:
-            return tool.run(tool.input_model.model_validate(arguments or {}))
+            return rounded(tool.run(tool.input_model.model_validate(arguments or {})))
         except ValidationError as error:
             first = error.errors()[0]
             return {"error": f"{'.'.join(str(p) for p in first['loc'])}: {first['msg']}"}
@@ -148,7 +171,7 @@ class Toolbox:
             "p95_delivery": detail["p95_on"],
             "expected_days_late": detail["expected_days_late"],
             "expected_delay_cost_usd": detail["expected_cost"],
-            "delay_drivers_days": {d["label"]: d["days"] for d in detail["drivers"]},
+            "delay_drivers_days": {d["label"]: round(d["days"], 1) for d in detail["drivers"]},
             "late_handover_model": {
                 "probability": round(detail["model"]["p_late"], 3),
                 "strongest_inputs": [c["label"] for c in detail["model"]["contributions"][:3]],

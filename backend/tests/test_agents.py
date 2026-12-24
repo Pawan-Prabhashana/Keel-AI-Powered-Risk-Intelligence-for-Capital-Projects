@@ -8,7 +8,7 @@ import pytest
 
 from agents.assistant import Assistant
 from agents.panel import UNSOURCED_CONFIDENCE_CAP, RiskPanel
-from agents.tools import Toolbox
+from agents.tools import Toolbox, rounded
 from tests.conftest import NOW
 from tests.fakes import FakeAnthropic, reply, search_results, text, tool_use
 
@@ -40,6 +40,14 @@ def test_bad_tool_input_comes_back_as_an_error(demo_settings):
     assert "budget_usd" in box.call("plan_budget", {"budget_usd": -5})["error"]
     assert "KL-1001" in box.call("get_shipment", {"shipment_id": "nope"})["active_shipments"]
     assert "error" in box.call("delete_everything", {})
+
+
+def test_simulated_figures_are_rounded_and_prices_are_not():
+    assert rounded({"expected_delay_cost_usd": 783261.5, "p_miss": 0.9721,
+                    "expected_days_late": 27.97, "options": [{"cost": 85750.0}]}) == {
+        "expected_delay_cost_usd": 783000, "p_miss": 0.97, "expected_days_late": 28,
+        "options": [{"cost": 85750.0}]}
+    assert rounded({"p_miss": 0.9991, "saving": 1234.5}) == {"p_miss": 0.99, "saving": 1200}
 
 
 # -- assistant --------------------------------------------------------------

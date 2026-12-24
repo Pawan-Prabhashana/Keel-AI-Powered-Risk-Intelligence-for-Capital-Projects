@@ -1,6 +1,6 @@
 """Answers common questions without a language model.
 
-Used when no Anthropic key is configured. It recognises a handful of intents,
+Used when no model key is configured, and by the public demo. It recognises a handful of intents,
 calls the same tools and fills in short templates, so the console stays useful
 and the demo costs nothing to host.
 """
