@@ -12,11 +12,11 @@
 import logging
 from typing import Any, AsyncIterator, Dict, List, Optional
 
-import anthropic
 from starlette.concurrency import run_in_threadpool
 
 from agents import grounding, offline
 from agents.errors import explain
+from agents.llm import MODEL_ERRORS, make_client
 from agents.tools import Toolbox
 from config.settings import Settings
 
@@ -50,13 +50,12 @@ escalations and plans belong to a person in the console.
 
 
 class Assistant:
-    def __init__(self, settings: Settings, client: Optional[anthropic.AsyncAnthropic] = None):
+    def __init__(self, settings: Settings, client: Optional[Any] = None):
         self.settings = settings
         self.toolbox = Toolbox(str(settings.db_path))
         self.client = client
         if client is None and settings.llm_enabled:
-            self.client = anthropic.AsyncAnthropic(
-                api_key=settings.anthropic_api_key, max_retries=3, timeout=120)
+            self.client = make_client(settings, timeout=120)
 
     async def stream(self, question: str,
                      history: List[Dict[str, str]]) -> AsyncIterator[Dict[str, Any]]:
@@ -67,7 +66,7 @@ class Assistant:
         try:
             async for event in self._online(question, history):
                 yield event
-        except anthropic.APIError as error:
+        except MODEL_ERRORS as error:
             logger.exception("Assistant request failed")
             yield {"type": "error", "message": explain(error)}
 
@@ -92,15 +91,16 @@ class Assistant:
         tokens_in = tokens_out = 0
         for round_number in range(MAX_ROUNDS):
             # On the last round the model has to answer with what it has.
-            tools = self.toolbox.schemas() if round_number < MAX_ROUNDS - 1 else None
+            last = round_number == MAX_ROUNDS - 1
             text = ""
             async with self.client.messages.stream(
-                model=self.settings.anthropic_model,
+                model=self.settings.model,
                 max_tokens=MAX_TOKENS,
                 system=[{"type": "text", "text": SYSTEM,
                          "cache_control": {"type": "ephemeral"}}],
                 messages=messages,
-                **({"tools": tools} if tools else {}),
+                tools=self.toolbox.schemas(),
+                **({"tool_choice": {"type": "none"}} if last else {}),
             ) as stream:
                 async for piece in stream.text_stream:
                     text += piece

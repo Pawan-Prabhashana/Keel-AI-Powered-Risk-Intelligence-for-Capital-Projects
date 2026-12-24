@@ -64,7 +64,7 @@ export function ActivityView() {
         description={
           status?.web_agents
             ? 'A pass forecasts every shipment and sends agents to search the web for risks to the costliest ones.'
-            : 'A pass forecasts every shipment. Add an Anthropic key and it also searches the web for new risks.'
+            : 'A pass forecasts every shipment. Add a model key and it also searches the web for new risks.'
         }
         actions={
           <ActionButton tone="signal" icon={Play} onClick={start} disabled={starting || running || status?.read_only}>

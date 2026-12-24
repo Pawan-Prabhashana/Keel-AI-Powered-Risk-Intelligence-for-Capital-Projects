@@ -5,28 +5,33 @@ searches the news for the shipments it is given and records one judgment per
 shipment through a structured tool. Material judgments then go to a sceptic
 that tries to knock them down; it can only lower confidence, never raise it.
 
-Two safeguards are enforced in code, not in the prompt:
+Claude searches the web itself. Other models get a news search tool that runs
+here (agents/news.py).
+
+Three safeguards are enforced in code, not in the prompt:
 
   * A source is kept only if its URL appeared in that agent's own search
     results. A material claim left without a single verified source loses
     confidence.
   * Judgments about shipments the agent was not given are dropped.
+  * An agent whose searches all failed reports a failure, not "no risk found".
 """
 
 import asyncio
 import logging
 from typing import Any, Dict, List, Literal, Optional, Set
 
-import anthropic
 from pydantic import BaseModel, Field, ValidationError
 
 from agents.grounding import compact
+from agents.llm import MODEL_ERRORS, ChatCompletions, make_client
+from agents.news import NewsQuery, NewsSearch, SearchUnavailable
 from config.settings import Settings
 
 logger = logging.getLogger(__name__)
 
 MAX_TOKENS = 8000
-MAX_TURNS = 6
+MAX_TURNS = 8
 UNSOURCED_CONFIDENCE_CAP = 40
 
 BRIEFS = {
@@ -108,6 +113,7 @@ def _tool(name: str, description: str, model: type) -> Dict[str, Any]:
 RECORD_JUDGMENTS = _tool("record_judgments", "Record your final judgment for every shipment.",
                          Judgments)
 RECORD_REVIEWS = _tool("record_reviews", "Record your review of every finding.", Reviews)
+SEARCH_NEWS = _tool("search_news", "Search news from the last month.", NewsQuery)
 
 
 def _shipment_brief(shipment: Dict[str, Any]) -> Dict[str, Any]:
@@ -131,21 +137,56 @@ def _searched_urls(content: List[Any]) -> Set[str]:
     return urls
 
 
+class _Searcher:
+    """Runs one agent's news searches and remembers what they returned."""
+
+    def __init__(self, search: Any, limit: int):
+        self._search = search
+        self._left = limit
+        self.urls: Set[str] = set()
+        self.succeeded = False
+        self.failure: Optional[SearchUnavailable] = None
+
+    async def run(self, arguments: Dict[str, Any]) -> Any:
+        if not self._left:
+            return {"error": "No searches left. Judge with what you have."}
+        try:
+            query = NewsQuery.model_validate(arguments).query
+        except ValidationError:
+            return {"error": "Give a query of 3 to 300 characters."}
+        self._left -= 1
+        try:
+            results = await self._search(query)
+        except SearchUnavailable as error:
+            self.failure = error
+            return {"error": "The search failed."}
+        self.succeeded = True
+        self.urls.update(r["url"] for r in results)
+        return {"results": results}
+
+
 class RiskPanel:
-    def __init__(self, settings: Settings, client: Optional[anthropic.AsyncAnthropic] = None):
+    def __init__(self, settings: Settings, client: Optional[Any] = None,
+                 search: Optional[Any] = None):
         self.settings = settings
         self._client = client
+        self._search = search or NewsSearch(settings.tavily_api_key)
 
     def __call__(self, shipments: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """Runs the panel from a worker thread. See `MonitorService`."""
         return asyncio.run(self.assess(shipments)) if shipments else []
 
     async def assess(self, shipments: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        client = self._client or anthropic.AsyncAnthropic(
-            api_key=self.settings.anthropic_api_key, max_retries=3, timeout=300)
-        results = await asyncio.gather(
-            *(self._specialist(client, domain, shipments) for domain in BRIEFS),
-            return_exceptions=True)
+        client = self._client or make_client(self.settings, timeout=300)
+        # Free tiers allow a handful of requests a minute, so take turns there.
+        turns = asyncio.Semaphore(1 if isinstance(client, ChatCompletions) else len(BRIEFS))
+
+        async def work(domain: str) -> List[Dict[str, Any]]:
+            async with turns:
+                return await self._specialist(client, domain, shipments)
+
+        results = await asyncio.gather(*(work(domain) for domain in BRIEFS),
+                                       return_exceptions=True)
 
         findings: List[Dict[str, Any]] = []
         failures = []
@@ -164,44 +205,67 @@ class RiskPanel:
         if material:
             try:
                 await self._sceptic(client, material)
-            except anthropic.APIError:
+            except MODEL_ERRORS:
                 logger.exception("The sceptic failed; keeping findings as recorded")
         return findings
 
-    async def _converse(self, client: anthropic.AsyncAnthropic, system: str, prompt: str,
-                        tools: List[Dict[str, Any]], record: str, schema: type):
+    async def _converse(self, client: Any, system: str, prompt: str,
+                        tools: List[Dict[str, Any]], record: str, schema: type,
+                        searcher: Optional[_Searcher] = None):
         """Runs one agent until it calls its `record` tool with valid input."""
         messages: List[Dict[str, Any]] = [{"role": "user", "content": prompt}]
         urls: Set[str] = set()
         for _ in range(MAX_TURNS):
             response = await client.messages.create(
-                model=self.settings.anthropic_model, max_tokens=MAX_TOKENS,
+                model=self.settings.model, max_tokens=MAX_TOKENS,
                 system=system, messages=messages, tools=tools)
             urls |= _searched_urls(response.content)
             messages.append({"role": "assistant", "content": response.content})
 
-            call = next((b for b in response.content
-                         if b.type == "tool_use" and b.name == record), None)
-            if call is not None:
-                try:
-                    return schema.model_validate(call.input), urls
-                except ValidationError as error:
-                    messages.append({"role": "user", "content": [{
-                        "type": "tool_result", "tool_use_id": call.id, "is_error": True,
-                        "content": f"Invalid input, call {record} again: "
-                                   f"{compact(error.errors(include_url=False))[:1500]}"}]})
-            elif response.stop_reason != "pause_turn":
-                messages.append({"role": "user", "content": f"Call {record} now."})
+            calls = [b for b in response.content if b.type == "tool_use"]
+            if not calls:
+                if response.stop_reason != "pause_turn":
+                    messages.append({"role": "user", "content": f"Call {record} now."})
+                continue
+
+            results = []
+            searched = False
+            for call in calls:
+                output: Any = {"error": f"There is no tool called {call.name}."}
+                if call.name == record:
+                    if searcher and searched:
+                        output = {"error": f"Read the search results, then call {record}."}
+                    elif searcher and not (searcher.succeeded or searcher.failure):
+                        output = {"error": "Search the news before you judge."}
+                    else:
+                        try:
+                            return schema.model_validate(call.input), urls
+                        except ValidationError as error:
+                            output = {"error": f"Invalid input, call {record} again: "
+                                      f"{compact(error.errors(include_url=False))[:1500]}"}
+                elif searcher and call.name == "search_news":
+                    searched = True
+                    output = await searcher.run(call.input)
+                results.append({"type": "tool_result", "tool_use_id": call.id,
+                                "content": compact(output), "is_error": "error" in output})
+            messages.append({"role": "user", "content": results})
         raise RuntimeError(f"The agent never called {record}.")
 
-    async def _specialist(self, client: anthropic.AsyncAnthropic, domain: str,
+    async def _specialist(self, client: Any, domain: str,
                           shipments: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        limit = self.settings.searches_per_agent
+        searcher = None
+        search_tool = {"type": "web_search_20250305", "name": "web_search", "max_uses": limit}
+        if isinstance(client, ChatCompletions):
+            searcher, search_tool = _Searcher(self._search, limit), SEARCH_NEWS
         recorded, urls = await self._converse(
             client, SPECIALIST.format(brief=BRIEFS[domain]),
             "Shipments:\n" + compact([_shipment_brief(s) for s in shipments]),
-            [{"type": "web_search_20250305", "name": "web_search",
-              "max_uses": self.settings.anthropic_search_max_uses}, RECORD_JUDGMENTS],
-            "record_judgments", Judgments)
+            [search_tool, RECORD_JUDGMENTS], "record_judgments", Judgments, searcher)
+        if searcher:
+            if not searcher.succeeded:
+                raise searcher.failure
+            urls = searcher.urls
 
         known = {s["id"] for s in shipments}
         findings = {}
@@ -224,7 +288,7 @@ class RiskPanel:
             }
         return list(findings.values())
 
-    async def _sceptic(self, client: anthropic.AsyncAnthropic,
+    async def _sceptic(self, client: Any,
                        findings: List[Dict[str, Any]]) -> None:
         """Challenges material findings in place."""
         recorded, _ = await self._converse(

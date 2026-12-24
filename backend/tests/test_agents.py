@@ -67,7 +67,8 @@ def test_the_assistant_stops_after_too_many_rounds(demo_settings):
     client = FakeAnthropic(lambda _: reply(tool_use("get_portfolio", {})))
     events = ask(demo_settings, "Loop", client)
     assert events[-1]["type"] == "error"
-    assert "tools" not in client.requests[-1]
+    assert "tool_choice" not in client.requests[-2]
+    assert client.requests[-1]["tool_choice"] == {"type": "none"}
 
 
 def test_history_always_starts_with_the_user(demo_settings):

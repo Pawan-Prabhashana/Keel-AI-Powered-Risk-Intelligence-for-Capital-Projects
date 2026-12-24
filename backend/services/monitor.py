@@ -5,7 +5,7 @@ A pass has two sources of judgments:
   * The forecaster, which always runs. It turns each simulated delivery into a
     schedule finding.
   * The risk panel, web-searching agents for political, tariff and logistics
-    risk. It runs when an Anthropic key is configured and looks at the
+    risk. It runs when a model key is configured and looks at the
     shipments with the most to lose.
 
 Both go through the same escalation policy and leave the same reasoning trace.
@@ -164,7 +164,7 @@ class MonitorService:
                 logger.exception("The risk panel failed")
                 note_parts.append(f"Forecast only: the web agents failed. {explain(error)}")
         elif judgments is None:
-            note_parts.append("Forecast only: no Anthropic key, so the web agents did not run.")
+            note_parts.append("Forecast only: no model key, so the web agents did not run.")
 
         for judgment in judgments or []:
             self._record(run_id, judgment, at, "Selected for a web risk check.")

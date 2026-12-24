@@ -3,6 +3,7 @@ uvicorn[standard]>=0.32,<1
 pydantic>=2.9,<3
 pydantic-settings>=2.6,<3
 anthropic>=2.0,<3
+httpx2>=2,<3
 numpy>=2.0,<3
 pandas>=2.2,<4
 scipy>=1.14,<2

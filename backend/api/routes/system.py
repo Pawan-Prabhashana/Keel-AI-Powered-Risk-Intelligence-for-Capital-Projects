@@ -37,7 +37,7 @@ def status(config: Settings = Depends(settings),
            store: MemoryService = Depends(memory)) -> Dict[str, Any]:
     """What the console header needs, cheap enough to poll."""
     return {
-        "assistant": config.anthropic_model if config.llm_enabled else "offline",
+        "assistant": config.model if config.llm_enabled else "offline",
         "web_agents": config.llm_enabled,
         "read_only": config.read_only,
         "open_escalations": len(store.get_open_escalations(limit=200)),
