@@ -13,7 +13,7 @@ import { STATUS_CHANGED } from '@/components/keel/keel-shell';
 import { messageOf, post, useApi } from '@/lib/keel/api';
 import { moment } from '@/lib/keel/format';
 import { severityMeta } from '@/lib/keel/tokens';
-import type { Decision, Escalation, FindingPanel, LearningProfile } from '@/lib/keel/types';
+import type { Decision, Escalation, FindingPanel, LearningProfile, Status } from '@/lib/keel/types';
 
 const COLUMNS: Column<Escalation>[] = [
   {
@@ -51,6 +51,7 @@ const CHOICES: { decision: Decision; label: string; icon: typeof Check; tone: 's
 
 function Review({ item, onDone, onClose }: { item: Escalation; onDone: (learned: string) => void; onClose: () => void }) {
   const { data, error, reload } = useApi<FindingPanel>(`/findings/${item.finding_id}`);
+  const readOnly = useApi<Status>('/status').data?.read_only ?? false;
   const [note, setNote] = useState('');
   const [pending, setPending] = useState<Decision | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
@@ -88,16 +89,17 @@ function Review({ item, onDone, onClose }: { item: Escalation; onDone: (learned:
           <label className="text-xs text-fg-muted">
             Note (optional)
             <textarea
-              value={note} onChange={(e) => setNote(e.target.value)} rows={2} maxLength={2000}
+              value={note} onChange={(e) => setNote(e.target.value)} rows={2} maxLength={2000} disabled={readOnly}
               className="mt-1 w-full resize-none rounded-md border border-line-strong bg-well px-2.5 py-2 text-sm text-fg"
             />
           </label>
+          {readOnly && <p className="text-xs text-fg-subtle">Decisions are turned off in this demo.</p>}
           {failed && <p role="alert" className="text-xs text-sev-high">{failed}</p>}
           <div className="flex flex-wrap gap-2">
             {CHOICES.map((c) => (
               <ActionButton
                 key={c.decision} tone={c.tone} icon={c.icon} title={c.hint}
-                disabled={pending !== null} onClick={() => decide(c.decision)}
+                disabled={readOnly || pending !== null} onClick={() => decide(c.decision)}
               >
                 {pending === c.decision ? 'Saving' : c.label}
               </ActionButton>

@@ -9,7 +9,7 @@ import {
 import { LineChart } from '@/components/charts/line-chart';
 import { messageOf, post, useApi, useDebounced } from '@/lib/keel/api';
 import { moment, percent, plural, usd, usdExact } from '@/lib/keel/format';
-import type { FrontierPoint, Plan, PlanPreview, PortfolioRisk } from '@/lib/keel/types';
+import type { FrontierPoint, Plan, PlanPreview, PortfolioRisk, Status } from '@/lib/keel/types';
 
 const STEP = 10_000;
 
@@ -72,6 +72,7 @@ function Planner({ points, risk }: { points: FrontierPoint[]; risk: PortfolioRis
   const settled = useDebounced(budget, 200);
   const preview = useApi<PlanPreview>(`/plans/preview?budget=${settled}`);
   const saved = useApi<{ plans: Plan[] }>('/plans');
+  const readOnly = useApi<Status>('/status').data?.read_only ?? false;
   // Keep the last plan on screen while the next one is computed.
   const [shown, setShown] = useState<PlanPreview | null>(null);
   if (preview.data && preview.data !== shown) setShown(preview.data);
@@ -124,7 +125,8 @@ function Planner({ points, risk }: { points: FrontierPoint[]; risk: PortfolioRis
             <SectionCard
               title="Best use of this budget" padded={false}
               actions={plan.actions.length > 0 && (
-                <ActionButton tone="signal" onClick={save} disabled={saving || budget !== settled}>
+                <ActionButton tone="signal" onClick={save} disabled={readOnly || saving || budget !== settled}
+                  title={readOnly ? 'Saving is turned off in this demo.' : undefined}>
                   {saving ? 'Saving' : 'Save as a plan'}
                 </ActionButton>
               )}
