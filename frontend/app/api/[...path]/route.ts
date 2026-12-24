@@ -10,7 +10,7 @@ import type { NextRequest } from 'next/server';
 
 export const dynamic = 'force-dynamic';
 
-const BACKEND_URL = process.env.BACKEND_URL ?? 'http://localhost:8000';
+const BACKEND_URL = (process.env.BACKEND_URL ?? 'http://localhost:8000').replace(/\/$/, '');
 const PASSED_BACK = ['content-type', 'content-disposition', 'cache-control', 'retry-after', 'x-request-id'];
 
 async function forward(request: NextRequest, { params }: { params: Promise<{ path: string[] }> }) {

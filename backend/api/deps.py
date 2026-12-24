@@ -49,10 +49,8 @@ class RateLimiter:
             return 0
 
 
-def protected(request: Request, config: Settings = Depends(settings)) -> None:
-    """Guards every endpoint that changes data or spends money."""
-    if config.read_only:
-        raise HTTPException(403, "This is a read-only demo.")
+def metered(request: Request, config: Settings = Depends(settings)) -> None:
+    """Checks the API key, if one is set, and the caller's request rate."""
     if config.keel_api_key:
         scheme, _, token = request.headers.get("authorization", "").partition(" ")
         if scheme.lower() != "bearer" or not secrets.compare_digest(
@@ -63,3 +61,10 @@ def protected(request: Request, config: Settings = Depends(settings)) -> None:
     if wait:
         raise HTTPException(429, "Too many requests. Try again shortly.",
                             headers={"Retry-After": str(int(wait) + 1)})
+
+
+def protected(request: Request, config: Settings = Depends(settings)) -> None:
+    """Guards every endpoint that changes shared data."""
+    if config.read_only:
+        raise HTTPException(403, "This is a read-only demo.")
+    metered(request, config)

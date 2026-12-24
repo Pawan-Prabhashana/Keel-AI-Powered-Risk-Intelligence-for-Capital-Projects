@@ -10,7 +10,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from api.deps import protected, settings
+from api.deps import metered, settings
 from config.settings import Settings
 from repositories import AssistantRepo
 
@@ -41,9 +41,10 @@ def get_conversation(conversation_id: uuid.UUID,
     return {"id": str(conversation_id), "messages": messages}
 
 
-@router.post("", dependencies=[Depends(protected)])
-async def ask(body: Question, request: Request,
+@router.post("", dependencies=[Depends(metered)])
+async def ask(body: Question, request: Request, config: Settings = Depends(settings),
               repo: AssistantRepo = Depends(_repo)) -> StreamingResponse:
+    """A read-only demo still answers, without a model and without keeping the chat."""
     assistant = request.app.state.assistant
     conversation_id = str(body.conversation_id or uuid.uuid4())
     history = await run_in_threadpool(repo.messages, conversation_id)
@@ -55,7 +56,7 @@ async def ask(body: Question, request: Request,
         yield frame({"type": "start", "conversation_id": conversation_id})
         try:
             async for event in assistant.stream(body.message, history):
-                if event["type"] == "done":
+                if event["type"] == "done" and not config.read_only:
                     # Stored only once complete, so a dropped connection never
                     # leaves half an exchange in the history.
                     await run_in_threadpool(repo.save, conversation_id, body.message, event)

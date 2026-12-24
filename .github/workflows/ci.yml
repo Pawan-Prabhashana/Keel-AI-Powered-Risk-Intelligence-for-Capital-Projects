@@ -59,5 +59,11 @@ jobs:
         run: |
           curl --fail --silent localhost:3000/api/portfolio | jq --exit-status '.shipments | length == 14'
           curl --fail --silent --output /dev/null localhost:3000/portfolio
+      - name: Build the public demo and ask it a question
+        run: |
+          docker build --tag keel-demo --file backend/Dockerfile.vercel backend
+          docker run --detach --name demo --read-only --tmpfs /tmp --publish 8080:80 keel-demo
+          curl --fail --silent --retry 30 --retry-all-errors --retry-delay 1 localhost:8080/ready
+          curl --fail --silent localhost:8080/api/assistant --json '{"message": "Why is KL-1001 late?"}' | grep --quiet '"type": "done"'
       - if: failure()
         run: docker compose logs

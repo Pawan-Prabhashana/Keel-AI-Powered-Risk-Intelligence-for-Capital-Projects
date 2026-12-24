@@ -151,8 +151,8 @@ def test_the_assistant_streams_and_remembers(client):
 WRITES = [
     ("/api/runs", None), ("/api/findings/1/feedback", {"decision": "approved"}),
     ("/api/plans", {"budget": 1000}), ("/api/plans/1/decision", {"status": "approved"}),
-    ("/api/assistant", {"message": "hi"}),
 ]
+QUESTION = ("/api/assistant", {"message": "Why is KL-1001 late?"})
 
 
 @pytest.mark.parametrize("path, body", WRITES)
@@ -160,7 +160,16 @@ def test_read_only_mode_blocks_every_write(make_client, path, body):
     assert make_client(read_only=True).post(path, json=body).status_code == 403
 
 
-@pytest.mark.parametrize("path, body", WRITES)
+def test_a_read_only_demo_answers_without_a_model_or_a_record(make_client):
+    client = make_client(read_only=True, llm_api_key="never-spent")
+    path, body = QUESTION
+    done = events(client.post(path, json=body))[-1]
+    assert done["type"] == "done" and done["model"] == "offline"
+    assert client.get("/api/assistant/conversations").json() == {"conversations": []}
+    assert client.get("/api/status").json()["assistant"] == "offline"
+
+
+@pytest.mark.parametrize("path, body", [*WRITES, QUESTION])
 def test_an_api_key_guards_every_write(make_client, path, body):
     client = make_client(keel_api_key="secret")
     assert client.post(path, json=body).status_code == 401
@@ -181,6 +190,7 @@ def test_every_write_route_is_guarded(make_client):
     client = make_client(read_only=True)
     paths = [path for path, methods in client.get("/openapi.json").json()["paths"].items()
              if set(methods) - {"get"}]
+    paths.remove(QUESTION[0])
     assert len(paths) == len(WRITES)
     for path in paths:
         response = client.post(re.sub(r"{\w+}", "1", path), json={})
