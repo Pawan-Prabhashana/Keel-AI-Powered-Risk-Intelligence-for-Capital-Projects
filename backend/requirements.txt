@@ -12,3 +12,4 @@ md2docx-python>=1.0.0
 Spire.Doc.Free
 python-docx>=0.8.11
 markdown>=3.5.1
+pytest>=8.0.0

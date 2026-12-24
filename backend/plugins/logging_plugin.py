@@ -331,9 +331,10 @@ class LoggingPlugin:
             if where_clauses:
                 where_clause = "WHERE " + " AND ".join(where_clauses)
             
-            # Execute query with column order matching the table definition
+            # Execute query with column order matching the table definition.
+            # SQLite has no SELECT TOP - LIMIT goes at the end of the query.
             query = f"""
-                SELECT TOP {limit} 
+                SELECT
                     thinking_id, agent_name, thinking_stage, thought_content, 
                     thinking_stage_output, agent_output,
                     conversation_id, session_id, agent_ref_id, model_deployment_name, 
@@ -341,9 +342,10 @@ class LoggingPlugin:
                 FROM dim_agent_thinking_log
                 {where_clause}
                 ORDER BY created_date DESC
+                LIMIT ?
             """
             
-            cursor.execute(query, params)
+            cursor.execute(query, params + [limit])
             
             # Fetch results
             columns = [column[0] for column in cursor.description]

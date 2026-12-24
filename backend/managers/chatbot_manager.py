@@ -5,8 +5,8 @@ import asyncio
 import json
 import re
 import os
-import pyodbc
 import time
+import traceback
 from datetime import datetime
 from dotenv import load_dotenv
 from typing import Dict, List, Any, Optional, Set
@@ -37,6 +37,11 @@ from plugins.logging_plugin import LoggingPlugin
 from plugins.report_file_plugin import ReportFilePlugin
 from plugins.political_risk_json_plugin import PoliticalRiskJsonPlugin
 from plugins.citation_handler_plugin import CitationLoggerPlugin
+from plugins.memory_plugin import MemoryPlugin
+from services.memory_service import MemoryService
+from services.finding_extractor import extract_findings
+from services.reasoning_recorder import ReasoningRecorder, TRIAGE
+from utils import db as _db
 
 # Load environment variables from .env file
 load_dotenv()
@@ -89,6 +94,10 @@ class ChatbotManager:
         self._session_lock = asyncio.Lock()
         self._processing_locks = {}
         self._session_tasks = {}
+
+        # One lock per AgentGroupChat: SK guards a chat with a single activity
+        # flag, so every turn on a given chat has to be serialised.
+        self._chat_locks = {}
         
         # Rate limiting
         self.rate_limiter = RateLimitedExecutor(max_concurrent=2, requests_per_minute=20)
@@ -99,24 +108,46 @@ class ChatbotManager:
         except Exception as e:
             print(f"Error initializing web search plugin: {e}")
             self.web_search_plugin = None
+
+        # Agent memory: this manager owns the monitor_run lifecycle for a pass.
+        try:
+            self.memory = MemoryService(connection_string)
+        except Exception as e:
+            print(f"Error initializing memory service: {e}")
+            self.memory = None
+
+        # A pass that died mid-flight (or a killed process) leaves its run row
+        # open, which makes every later "is a pass running?" read wrong.
+        self._close_dangling_runs()
+
+        # Read-side of memory, attached to the risk agents so they can pull
+        # a shipment's history mid-reasoning.
+        try:
+            self.memory_plugin = MemoryPlugin(connection_string)
+        except Exception as e:
+            print(f"Error initializing memory plugin: {e}")
+            self.memory_plugin = None
     
     def __del__(self):
-        """Destructor to ensure resources are cleaned up."""
+        """Best-effort cleanup on garbage collection.
+
+        Async session teardown cannot run reliably from a destructor (the loop
+        may be running, closed, or gone during interpreter shutdown), so this
+        only attempts it when an idle loop is available, and never raises.
+        """
         try:
-            # Create a new event loop for cleanup if none exists
-            try:
-                loop = asyncio.get_event_loop()
-            except RuntimeError:
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-            
-            # Run the cleanup in the event loop
-            if self.chat_sessions:
-                # Use cleanup_sessions not cleanup_all_sessions
-                loop.run_until_complete(self.cleanup_sessions(max_age_minutes=0))
-                    
+            if getattr(self, "chat_sessions", None):
+                try:
+                    loop = asyncio.get_event_loop_policy().get_event_loop()
+                except Exception:
+                    loop = None
+                # cleanup_all_sessions() is the real method; the old code
+                # called a non-existent cleanup_sessions() and threw on every GC.
+                if loop is not None and not loop.is_running() and not loop.is_closed():
+                    loop.run_until_complete(self.cleanup_all_sessions())
+
             # Cancel any tracked tasks
-            for session_id, tasks in self._session_tasks.items():
+            for tasks in getattr(self, "_session_tasks", {}).values():
                 for task in tasks:
                     if not task.done():
                         task.cancel()
@@ -129,12 +160,289 @@ class ChatbotManager:
         for session_id in session_ids:
             await self.close_session(session_id)
     
+    # ---- Group-chat turn safety -------------------------------------------
+    # AgentChat guards a whole chat object with one _is_active flag (see
+    # semantic_kernel/agents/group_chat/agent_chat.py). add_chat_message,
+    # invoke_agent and reset each take that flag on entry and release it in a
+    # finally. Two consequences drive the helpers below:
+    #   1. Two coroutines cannot touch one chat at the same time - the second
+    #      raises "Unable to proceed while another agent is active."
+    #   2. Abandoning an invoke() generator mid-iteration (returning out of the
+    #      async for) never runs its finally deterministically, so the flag
+    #      stays set and every later call on that chat raises the same error.
+    # Every chat operation therefore goes through these helpers: one lock per
+    # chat, and a guaranteed generator close.
+
+    def _chat_lock(self, chat):
+        """Returns the lock that serialises every operation on one chat."""
+        key = id(chat)
+        lock = self._chat_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._chat_locks[key] = lock
+        return lock
+
+    @staticmethod
+    def _resolve_agent(chat, agent_name):
+        """Finds a registered agent on a chat by name."""
+        for agent in getattr(chat, "agents", None) or []:
+            if getattr(agent, "name", None) == agent_name:
+                return agent
+        return None
+
+    def _release_chat_activity(self, chat):
+        """Clears the activity flag if a previous turn left it set.
+
+        The turn helpers call this while holding the chat's lock, so there is no
+        legitimate holder whose flag could be stolen; it only ever clears one
+        stranded by a path that did not release its own.
+        """
+        try:
+            if getattr(chat, "is_active", False):
+                chat.clear_activity_signal()
+                print("Released a stale chat activity flag")
+        except Exception as e:
+            print(f"Error releasing chat activity flag: {e}")
+
+    @staticmethod
+    async def _close_agent_stream(stream):
+        """Closes an invoke() generator so AgentChat runs its release finally."""
+        try:
+            await stream.aclose()
+        except Exception as e:
+            print(f"Error closing agent stream: {e}")
+
+    @staticmethod
+    def _scrub_text(text):
+        """Strips trailing whitespace from a prompt string bound for the model."""
+        return text.rstrip() if isinstance(text, str) else text
+
+    @staticmethod
+    def _scrub_message(message):
+        """Strips trailing whitespace from every text part of a message.
+
+        Anthropic rejects a request whose final assistant message ends with
+        whitespace, so no content may reach the model un-stripped. The item
+        text is edited directly because ChatMessageContent.content ignores an
+        assignment of "".
+        """
+        for item in getattr(message, "items", None) or []:
+            text = getattr(item, "text", None)
+            if isinstance(text, str) and text != text.rstrip():
+                item.text = text.rstrip()
+        return message
+
+    def _scrub_chat_history(self, chat):
+        """Strips trailing whitespace from a chat's history before it is sent.
+
+        Agent replies arrive with whatever whitespace the model emitted, and
+        history is replayed on every later turn, so one un-stripped reply
+        breaks every subsequent request. Trailing messages left with no text
+        at all are dropped: an empty assistant turn carries no information and
+        Anthropic rejects it as a prefill.
+        """
+        history = getattr(chat, "history", None)
+        messages = getattr(history, "messages", None)
+        if not messages:
+            return
+
+        for message in messages:
+            self._scrub_message(message)
+
+        while messages:
+            last = messages[-1]
+            if last.role != AuthorRole.ASSISTANT or (last.content or "").strip():
+                break
+            print("Dropping an empty trailing assistant message from history")
+            messages.pop()
+
+    def _make_message(self, content, role=AuthorRole.ASSISTANT, name=None):
+        """Builds a chat message with model-safe content."""
+        message = ChatMessageContent(role=role, name=name, content=content)
+        return self._scrub_message(message)
+
+    async def _add_chat_message_safe(self, chat, message):
+        """Adds one message to a chat, serialised against every other turn.
+
+        Replaces bare chat.add_chat_message() calls, which raced with in-flight
+        agent turns and were the direct source of the active-agent crash.
+        """
+        self._scrub_message(message)
+        async with self._chat_lock(chat):
+            self._release_chat_activity(chat)
+            self._scrub_chat_history(chat)
+            await chat.add_chat_message(message)
+
+    async def _invoke_agent_turn(self, chat, agent_name, timeout=420,
+                                 cancellation_token=None, on_message=None):
+        """Runs exactly one named agent to completion and returns its message.
+
+        Drives chat.invoke(agent=...) - a single agent turn - instead of the
+        bare chat.invoke() selection loop, so a pass keeps its intended order
+        and cannot be handed a different agent than the caller asked for. The
+        single-agent path in AgentGroupChat also skips the is_complete check,
+        so a finished chat no longer raises "Chat is already complete".
+
+        Args:
+            chat: The chat to invoke on.
+            agent_name: Which registered agent takes this turn.
+            timeout: Seconds to allow the turn.
+            cancellation_token: Future that aborts the turn when resolved.
+            on_message: Optional async hook called with each message from the
+                agent. Return False to keep waiting (used to skip the interim
+                "still working" replies), True to accept it as the result.
+
+        Returns:
+            The agent's message, or None if it never produced one.
+        """
+        agent = self._resolve_agent(chat, agent_name)
+        if agent is None:
+            print(f"Cannot invoke {agent_name}: not registered on this chat")
+            return None
+
+        result = None
+
+        async with self._chat_lock(chat):
+            self._release_chat_activity(chat)
+            self._scrub_chat_history(chat)
+
+            stream = chat.invoke(agent=agent)
+            try:
+                # asyncio.timeout raises inside this coroutine rather than
+                # cancelling a wrapper task, so the finally below still runs
+                # in the same task and the chat is always released.
+                async with asyncio.timeout(timeout):
+                    async for response in stream:
+                        if cancellation_token is not None and cancellation_token.done():
+                            print(f"{agent_name} turn cancelled via token")
+                            break
+
+                        if not response or getattr(response, "name", None) != agent_name:
+                            continue
+
+                        self._scrub_message(response)
+
+                        if on_message is not None and not await on_message(response):
+                            continue
+
+                        result = response
+                        break
+            except (asyncio.TimeoutError, TimeoutError):
+                print(f"{agent_name} did not respond within {timeout} seconds")
+            except Exception as e:
+                print(f"Error invoking {agent_name}: {e}")
+                traceback.print_exc()
+            finally:
+                await self._close_agent_stream(stream)
+                self._release_chat_activity(chat)
+
+        return result
+
+    async def _run_agent_turn_rate_limited(self, chat, agent_name, timeout=420,
+                                           cancellation_token=None, on_message=None):
+        """One agent turn, paced by the shared rate limiter."""
+        return await self.rate_limiter.execute_with_limit(
+            self._invoke_agent_turn,
+            chat,
+            agent_name,
+            timeout=timeout,
+            cancellation_token=cancellation_token,
+            on_message=on_message
+        )
+
+    async def _invoke_agent_directly(self, agent, prompt, timeout=420):
+        """Runs one agent outside any group chat and returns its reply text.
+
+        Agent.invoke() is an async generator - it is defined with `async def`
+        and `yield`, so calling it returns a generator immediately rather than
+        a coroutine. Every direct-invocation fallback in this file used to
+        `await` that call, which raises "object async_generator can't be used
+        in an 'await' expression" and meant these fallbacks never produced a
+        report. Fixed the same way as _invoke_agent_turn: iterate with
+        `async for`, keep the last message, and always close the generator.
+
+        Returns:
+            str: The agent's reply text, or None on timeout/no response.
+        """
+        text = None
+        stream = agent.invoke(self._scrub_text(prompt))
+        try:
+            async with asyncio.timeout(timeout):
+                async for item in stream:
+                    # Agent.invoke() yields AgentResponseItem[ChatMessageContent]
+                    # in current SK; tolerate a bare message too in case that
+                    # shape changes upstream.
+                    message = getattr(item, "message", item)
+                    content = getattr(message, "content", None)
+                    if content:
+                        text = content
+        except (asyncio.TimeoutError, TimeoutError):
+            print(f"Direct invocation of {getattr(agent, 'name', 'agent')} timed out after {timeout} seconds")
+        except Exception as e:
+            print(f"Error during direct invocation of {getattr(agent, 'name', 'agent')}: {e}")
+            traceback.print_exc()
+        finally:
+            await self._close_agent_stream(stream)
+
+        return text
+
+    def _latest_agent_event_output(self, conversation_id, agent_name, action=None):
+        """Reads an agent's most recent logged output for one conversation.
+
+        Args:
+            conversation_id: The conversation to look up.
+            agent_name: The agent whose output to read.
+            action: Optional exact action filter (e.g. "Political Risk JSON Data").
+
+        Returns:
+            str: The agent_output text, or None if nothing is logged yet.
+
+        Every direct-invocation fallback used pyodbc.connect() with a
+        SQL-Server-style "TOP 1" query against what is actually a SQLite
+        file path, which is why it failed with "near '1': syntax error" -
+        SQLite has no TOP clause. This uses the same SQLite connection
+        factory (utils.db) and LIMIT syntax the rest of the app already
+        reads dim_agent_event_log through.
+        """
+        try:
+            conn = _db.connect(self.connection_string)
+            try:
+                cursor = conn.cursor()
+                query = """
+                    SELECT agent_output
+                    FROM dim_agent_event_log
+                    WHERE conversation_id = ?
+                      AND agent_name = ?
+                """
+                params = [conversation_id, agent_name]
+                if action:
+                    query += " AND action = ?"
+                    params.append(action)
+                query += " ORDER BY event_time DESC LIMIT 1"
+
+                cursor.execute(query, params)
+                row = cursor.fetchone()
+                cursor.close()
+                return row["agent_output"] if row and row["agent_output"] else None
+            finally:
+                conn.close()
+        except Exception as e:
+            print(f"Error retrieving {agent_name} output for conversation {conversation_id}: {e}")
+            return None
+
     # Improve reset_chat_activity in chatbot_manager.py:
     async def reset_chat_activity(self, chat):
         """Reset a chat's activity state to allow it to be used again."""
         print("Resetting chat activity...")
         
         try:
+            # The real AgentChat/AgentGroupChat state, as opposed to the
+            # private names below which do not exist on every SK version.
+            self._release_chat_activity(chat)
+            if getattr(chat, "is_complete", False):
+                chat.is_complete = False
+                print("Reset is_complete to False")
+
             # Reset internal state variables
             if hasattr(chat, '_current_agent'):
                 chat._current_agent = None
@@ -317,6 +625,9 @@ class ChatbotManager:
         # Web search plugin for the risk agents
         web_search = [self.web_search_plugin] if self.web_search_plugin else []
 
+        # Memory plugin for the risk agents (read-before-judge)
+        memory = [self.memory_plugin] if self.memory_plugin else []
+
         # Create scheduler agent
         print(f"Creating/retrieving scheduler agent for session {session_id}...")
         agents[SCHEDULER_AGENT] = await create_or_reuse_agent(
@@ -334,7 +645,7 @@ class ChatbotManager:
             agent_name=POLITICAL_RISK_AGENT,
             model_deployment_name=ai_agent_settings.model_deployment_name,
             instructions=get_political_risk_agent_instructions(),
-            plugins=[political_logging, political_risk_json_plugin, citation_logger_plugin, *web_search]
+            plugins=[political_logging, political_risk_json_plugin, citation_logger_plugin, *web_search, *memory]
         )
 
         # Create tariff risk agent with web search
@@ -344,7 +655,7 @@ class ChatbotManager:
             agent_name=TARIFF_RISK_AGENT,
             model_deployment_name=ai_agent_settings.model_deployment_name,
             instructions=get_tariff_risk_agent_instructions(),
-            plugins=[tariff_logging, *web_search]
+            plugins=[tariff_logging, *web_search, *memory]
         )
 
         # Create logistics risk agent with web search
@@ -354,7 +665,7 @@ class ChatbotManager:
             agent_name=LOGISTICS_RISK_AGENT,
             model_deployment_name=ai_agent_settings.model_deployment_name,
             instructions=get_logistics_risk_agent_instructions(),
-            plugins=[logistics_logging, *web_search]
+            plugins=[logistics_logging, *web_search, *memory]
         )
 
         # Create reporting agent with report file plugin
@@ -504,49 +815,18 @@ class ChatbotManager:
             The agent's response or None if timeout
         """
         async def execute():
-            # Add the message to chat
-            msg = ChatMessageContent(
-                role=AuthorRole.ASSISTANT,
-                name=agent_name,
-                content=message_content
+            # The handoff content comes from the scheduler, so it is attributed
+            # to the scheduler rather than to the agent about to read it.
+            await self._add_chat_message_safe(
+                chat,
+                self._make_message(
+                    message_content,
+                    role=AuthorRole.ASSISTANT,
+                    name=SCHEDULER_AGENT
+                )
             )
-            await chat.add_chat_message(msg)
-            
-            # Get agent response with timeout
-            responses = []
-            try:
-                # Set a timeout for this specific agent
-                agent_timeout = 420  # seconds
-                
-                # Create a task with timeout
-                async def get_response():
-                    async for response in chat.invoke():
-                        if response and hasattr(response, 'name') and response.name == agent_name:
-                            responses.append(response)
-                            return
-                
-                # Add retry mechanism
-                retry_count = 0
-                max_retries = 2
-                
-                while retry_count <= max_retries:
-                    try:
-                        # Wait for response with timeout
-                        await asyncio.wait_for(get_response(), timeout=agent_timeout)
-                        break  # Success, exit the retry loop
-                    except asyncio.TimeoutError:
-                        retry_count += 1
-                        if retry_count <= max_retries:
-                            print(f"{agent_name} timeout, retry {retry_count}/{max_retries}")
-                            await asyncio.sleep(1)  # Brief pause before retry
-                        else:
-                            print(f"Timeout waiting for {agent_name} response after {agent_timeout} seconds and {max_retries} retries")
-                
-            except Exception as e:
-                print(f"Error processing {agent_name}: {e}")
-            
-            return responses[0] if responses else None
-        
+            return await self._invoke_agent_turn(chat, agent_name, timeout=420)
+
         # Execute with rate limiting
         return await self.rate_limiter.execute_with_limit(execute)
     
@@ -559,110 +839,58 @@ class ChatbotManager:
             timeout_seconds: Timeout in seconds
             cancellation_token: Optional cancellation token
         """
-        start_time = time.time()
         scheduler_attempts = 0
         max_scheduler_attempts = 2
-        
-        try:
-            # Track all running tasks to ensure proper cleanup
-            running_tasks = set()
-            
-            async def process_stream():
-                nonlocal scheduler_attempts
-                
-                try:
-                    async for response in chat.invoke():
-                        # Check for cancellation
+
+        # This is the selection-strategy driven path: the group chat picks who
+        # speaks next. It still has to hold the chat lock and close its
+        # generator, or it strands the activity flag for the next caller.
+        async with self._chat_lock(chat):
+            self._release_chat_activity(chat)
+            self._scrub_chat_history(chat)
+
+            # The selection loop refuses to start on a chat already marked
+            # complete (automatic_reset is off), and an earlier single-agent
+            # turn can have set that flag.
+            if getattr(chat, "is_complete", False):
+                print("Clearing is_complete before the group chat loop")
+                chat.is_complete = False
+
+            stream = chat.invoke()
+            try:
+                async with asyncio.timeout(timeout_seconds):
+                    async for response in stream:
                         if cancellation_token and cancellation_token.done():
                             print("Processing cancelled via token")
-                            return
-                            
-                        # Check for timeout
-                        if time.time() - start_time > timeout_seconds:
-                            print(f"Process timeout after {timeout_seconds} seconds")
-                            return
-                            
+                            break
+
                         if response is None:
                             continue
-                        if not hasattr(response, 'name') or not response.name:
+                        if not getattr(response, "name", None):
                             continue
-                        
+
+                        self._scrub_message(response)
                         agent_name = response.name
                         latest_responses[agent_name] = response
-                        
+
                         # Count scheduler attempts to avoid infinite loops
                         if agent_name == SCHEDULER_AGENT:
                             scheduler_attempts += 1
                             if scheduler_attempts >= max_scheduler_attempts:
                                 print(f"Reached maximum scheduler attempts ({max_scheduler_attempts})")
-                        
+
                         # Check if we've got responses from all expected agents
                         if all(agent in latest_responses for agent in [SCHEDULER_AGENT, REPORTING_AGENT]):
                             print("Received responses from all required agents, terminating early")
-                            return
-                            
-                except asyncio.CancelledError:
-                    print("Process stream task was cancelled")
-                    raise
-                except Exception as e:
-                    print(f"Error in process_stream: {e}")
-                    import traceback
-                    traceback.print_exc()
-                finally:
-                    # Remove this task from the running set when done
-                    if process_task in running_tasks:
-                        running_tasks.remove(process_task)
-            
-            # Create the main processing task
-            process_task = asyncio.create_task(process_stream())
-            running_tasks.add(process_task)
-            
-            # Create a timeout task
-            timeout_task = asyncio.create_task(asyncio.sleep(timeout_seconds))
-            
-            # Set up tasks to wait for
-            wait_tasks = {process_task, timeout_task}
-            
-            # Add cancellation token if provided
-            if cancellation_token:
-                # Create a task that will complete when the cancellation token is done
-                async def wait_for_cancellation():
-                    # Wait for the future to complete
-                    await asyncio.shield(cancellation_token)
-                    return True
-                    
-                cancellation_task = asyncio.create_task(wait_for_cancellation())
-                wait_tasks.add(cancellation_task)
-            
-            # Wait for completion or timeout
-            done, pending = await asyncio.wait(
-                wait_tasks,
-                return_when=asyncio.FIRST_COMPLETED
-            )
-            
-            # Cancel any pending tasks
-            for task in pending:
-                task.cancel()
-                
-            # Clean up running tasks if needed
-            for task in running_tasks.copy():
-                if not task.done():
-                    task.cancel()
-                    
-            # Handle timeout
-            if timeout_task in done:
+                            break
+            except (asyncio.TimeoutError, TimeoutError):
                 print(f"Process timed out after {timeout_seconds} seconds")
-            
-            # Handle cancellation
-            if cancellation_token and cancellation_token.done():
-                print("Process was cancelled")
-            
-        except asyncio.TimeoutError:
-            print(f"Process timed out after {timeout_seconds} seconds")
-        except Exception as e:
-            print(f"Error during _process_with_timeout: {e}")
-            import traceback
-            traceback.print_exc()
+            except Exception as e:
+                print(f"Error during _process_with_timeout: {e}")
+                traceback.print_exc()
+            finally:
+                await self._close_agent_stream(stream)
+                self._release_chat_activity(chat)
 
     async def generate_report_directly(self, session, risk_agent_name, latest_responses, conversation_id, session_id, original_message):
         """Directly invokes the reporting agent with improved political risk integration.
@@ -715,33 +943,15 @@ class ChatbotManager:
             
             # Then try to get structured data from the database
             if risk_agent_name == POLITICAL_RISK_AGENT:
-                try:
-                    # Query the event log for political risk JSON data
-                    conn = pyodbc.connect(self.connection_string)
-                    cursor = conn.cursor()
-                    
-                    # Look for political risk JSON data for this conversation
-                    cursor.execute("""
-                        SELECT TOP 1 agent_output
-                        FROM dim_agent_event_log
-                        WHERE agent_name = 'POLITICAL_RISK_AGENT'
-                        AND action = 'Political Risk JSON Data'
-                        AND conversation_id = ?
-                        ORDER BY event_time DESC
-                    """, (conversation_id,))
-                    
-                    row = cursor.fetchone()
-                    if row and row[0]:
-                        try:
-                            political_risk_data = json.loads(row[0])
-                            print(f"Retrieved political risk JSON data with {len(political_risk_data.get('political_risks', []))} risks")
-                        except Exception as json_error:
-                            print(f"Error parsing political risk JSON data: {json_error}")
-                    
-                    cursor.close()
-                    conn.close()
-                except Exception as db_error:
-                    print(f"Error retrieving political risk data: {db_error}")
+                raw_json = self._latest_agent_event_output(
+                    conversation_id, POLITICAL_RISK_AGENT, action="Political Risk JSON Data"
+                )
+                if raw_json:
+                    try:
+                        political_risk_data = json.loads(raw_json)
+                        print(f"Retrieved political risk JSON data with {len(political_risk_data.get('political_risks', []))} risks")
+                    except Exception as json_error:
+                        print(f"Error parsing political risk JSON data: {json_error}")
             
             # Prepare additional context for political risk data
             political_risk_context = ""
@@ -829,63 +1039,55 @@ class ChatbotManager:
             ```
             """
 
-            # Invoke the reporting agent directly with timeout
-            try:
-                reporting_timeout = 420
-                reporting_response = await asyncio.wait_for(
-                    reporting_agent.invoke(report_input),
-                    timeout=reporting_timeout
+            # Invoke the reporting agent directly, outside the group chat
+            reporting_response = await self._invoke_agent_directly(
+                reporting_agent, report_input, timeout=420
+            )
+
+            if reporting_response:
+                # Format as a ChatMessageContent
+                # Check if response already has the prefix
+                if not reporting_response.startswith("REPORTING_AGENT >"):
+                    formatted_response = f"REPORTING_AGENT > {reporting_response}"
+                else:
+                    formatted_response = reporting_response
+                
+                # Clean the response to remove any debugging info
+                cleaned_response = f"REPORTING_AGENT > {self._clean_report_output(reporting_response)}"
+                
+                latest_responses[REPORTING_AGENT] = self._make_message(
+                    cleaned_response,
+                    role=AuthorRole.ASSISTANT,
+                    name=REPORTING_AGENT
+                )
+                print("Successfully generated report through direct agent invocation")
+
+                # Store the directly generated report in the event log
+                await self._store_agent_output(
+                    session_id=session_id,
+                    agent_name=REPORTING_AGENT,
+                    agent_output=cleaned_response,
+                    action="Direct Report Generation"
                 )
 
-                if reporting_response:
-                    # Format as a ChatMessageContent
-                    # Check if response already has the prefix
-                    if not reporting_response.startswith("REPORTING_AGENT >"):
-                        formatted_response = f"REPORTING_AGENT > {reporting_response}"
-                    else:
-                        formatted_response = reporting_response
-                    
-                    # Clean the response to remove any debugging info
-                    cleaned_response = f"REPORTING_AGENT > {self._clean_report_output(reporting_response)}"
-                    
-                    latest_responses[REPORTING_AGENT] = ChatMessageContent(
-                        role=AuthorRole.ASSISTANT,
-                        name=REPORTING_AGENT,
-                        content=cleaned_response
-                    )
-                    print("Successfully generated report through direct agent invocation")
-
-                    # Store the directly generated report in the event log
-                    await self._store_agent_output(
+                # Log this action
+                try:
+                    self.logging_plugin.log_agent_event(
+                        agent_name="SYSTEM",
+                        action="Direct Report Generation",
+                        result_summary="Used direct agent invocation to generate report when normal flow failed",
+                        conversation_id=conversation_id,
                         session_id=session_id,
-                        agent_name=REPORTING_AGENT,
-                        agent_output=cleaned_response,
-                        action="Direct Report Generation"
+                        user_query=original_message,
+                        agent_output=cleaned_response
                     )
+                except Exception as e:
+                    print(f"Error logging direct report generation: {e}")
 
-                    # Log this action
-                    try:
-                        self.logging_plugin.log_agent_event(
-                            agent_name="SYSTEM",
-                            action="Direct Report Generation",
-                            result_summary="Used direct agent invocation to generate report when normal flow failed",
-                            conversation_id=conversation_id,
-                            session_id=session_id,
-                            user_query=original_message,
-                            agent_output=cleaned_response
-                        )
-                    except Exception as e:
-                        print(f"Error logging direct report generation: {e}")
-
-                    return True
-            except asyncio.TimeoutError:
-                print(f"Direct reporting agent invocation timed out after {reporting_timeout} seconds")
-            except Exception as e:
-                print(f"Error during direct reporting agent invocation: {e}")
+                return True
 
         except Exception as e:
             print(f"Direct report generation failed: {e}")
-            import traceback
             traceback.print_exc()
 
         return False
@@ -1268,9 +1470,8 @@ class ChatbotManager:
         Returns:
             ChatMessageContent: The formatted user message
         """
-        return ChatMessageContent(
-            role=AuthorRole.USER, 
-            content=f"""USER > {message}
+        return self._make_message(
+            f"""USER > {message}
             When logging your thinking with log_agent_thinking, use these parameters:
             - conversation_id: "{conversation_id}"
             - session_id: "{session_id}"
@@ -1279,9 +1480,243 @@ class ChatbotManager:
             When saving reports, use these parameters:
             - session_id: "{session_id}"
             - conversation_id: "{conversation_id}"
-            """
+            """,
+            role=AuthorRole.USER
         )
     
+    # ---- Agent memory: monitor_run lifecycle and finding capture -----------
+    # This manager owns the run lifecycle because it is the only place the
+    # political/tariff/logistics agents run, so it is the only place findings
+    # are produced. A "pass" is one scheduler -> risk agents -> reporting
+    # sequence, which is exactly the scope of the two risk query methods below.
+
+    def _pass_schedule_state(self):
+        """Reads the shipments and their current schedule variance for a pass.
+
+        The variance is stored on every finding this pass records, which is
+        what lets later passes compute real slip deltas.
+
+        Returns:
+            tuple: (shipment_ids, {shipment_id: days_variance})
+        """
+        if not self.schedule_plugin:
+            return [], {}
+
+        try:
+            rows = json.loads(self.schedule_plugin.get_schedule_comparison_data())
+            if isinstance(rows, dict):
+                print(f"Could not resolve pass shipments: {rows.get('error')}")
+                return [], {}
+
+            shipment_ids = []
+            variances = {}
+            for row in rows:
+                code = str(row.get("equipment_code") or "").strip()
+                if not code:
+                    continue
+                if code not in shipment_ids:
+                    shipment_ids.append(code)
+
+                variance = row.get("days_variance")
+                if variance is None:
+                    continue
+                try:
+                    variance = int(variance)
+                except (TypeError, ValueError):
+                    continue
+                # A shipment can have several milestone rows; the worst
+                # variance is the one that describes its delivery risk.
+                if code not in variances or variance > variances[code]:
+                    variances[code] = variance
+
+            return shipment_ids, variances
+        except Exception as e:
+            print(f"Error resolving pass shipments: {e}")
+            return [], {}
+
+    def _pass_shipment_ids(self):
+        """Returns just the shipment codes covered by this pass."""
+        return self._pass_schedule_state()[0]
+
+    def _start_monitor_run(self, notes=None):
+        """Opens a monitor_run for a full analysis pass.
+
+        Args:
+            notes: Short description of what kicked the pass off.
+
+        Returns:
+            int: The monitor_run id, or None if memory is unavailable.
+        """
+        if not self.memory:
+            return None
+
+        try:
+            return self.memory.start_run(notes=notes)
+        except Exception as e:
+            print(f"Error starting monitor run: {e}")
+            return None
+
+    def _finish_monitor_run(self, run_id, shipments_checked=0, items_promoted=0,
+                            status="complete", notes=None):
+        """Closes the monitor_run for a pass. Never raises."""
+        if not self.memory or run_id is None:
+            return
+
+        try:
+            self.memory.finish_run(
+                run_id,
+                shipments_checked=shipments_checked,
+                items_promoted=items_promoted,
+                status=status,
+                notes=notes
+            )
+        except Exception as e:
+            print(f"Error finishing monitor run {run_id}: {e}")
+
+    def _close_dangling_runs(self):
+        """Marks runs still flagged 'running' as failed. Never raises.
+
+        A pass only ever holds a run open while it is in flight, so any
+        'running' row found at startup belongs to a pass that died without
+        reaching its finally - a crash, or a killed process.
+        """
+        if not self.memory:
+            return
+
+        try:
+            stale = self.memory.runs.list(status="running")
+        except Exception as e:
+            print(f"Error reading dangling monitor runs: {e}")
+            return
+
+        for run in stale:
+            run_id = run.get("id")
+            try:
+                self.memory.finish_run(
+                    run_id,
+                    status="failed",
+                    notes="Closed on startup: pass did not finish"
+                )
+                print(f"Closed dangling monitor run {run_id}")
+            except Exception as e:
+                print(f"Error closing dangling monitor run {run_id}: {e}")
+
+    def _triage_content(self, shipment_id, variances, trends):
+        """Explains why this shipment was in the pass at all.
+
+        Uses the live schedule variance that promoted it, plus whatever the
+        shipment's history already says. Everything here is read from data,
+        so the step is system-derived.
+        """
+        variance = (variances or {}).get(shipment_id)
+        parts = [f"Shipment {shipment_id} included in this monitoring pass."]
+
+        if variance is None:
+            parts.append("No schedule variance was available at promotion time.")
+        elif variance > 0:
+            parts.append(f"Schedule shows {variance} day(s) behind plan.")
+        elif variance < 0:
+            parts.append(f"Schedule shows {abs(variance)} day(s) ahead of plan.")
+        else:
+            parts.append("Schedule is on plan.")
+
+        trends = trends or {}
+        if trends.get("finding_count"):
+            parts.append(
+                f"{trends['finding_count']} prior finding(s) across "
+                f"{trends['run_count']} check(s) on record."
+            )
+        else:
+            parts.append("No prior findings on record.")
+
+        return " ".join(parts)
+
+    def _record_pass_findings(self, run_id, latest_responses, shipment_ids, variances=None):
+        """Persists each risk agent's judgment from this pass.
+
+        Args:
+            run_id: The monitor_run this pass belongs to.
+            latest_responses: Agent name -> response message.
+            shipment_ids: The shipments the pass covered.
+            variances: {shipment_id: days_variance} observed this pass, stored
+                on each finding so slip deltas can be computed later.
+
+        Returns:
+            list: The finding dicts recorded, each with its finding_id.
+        """
+        if not self.memory:
+            return []
+
+        # The escalation policy weighs each finding against the shipment's
+        # history, so read the trends once for the whole pass.
+        trends_by_shipment = {}
+        for shipment_id in shipment_ids:
+            try:
+                trends_by_shipment[shipment_id] = self.memory.get_shipment_trends(shipment_id)
+            except Exception as e:
+                print(f"Error reading trends for {shipment_id}: {e}")
+
+        recorded = []
+        for agent_name in (POLITICAL_RISK_AGENT, TARIFF_RISK_AGENT, LOGISTICS_RISK_AGENT):
+            response = latest_responses.get(agent_name)
+            if not response:
+                continue
+
+            content = getattr(response, "content", None) or ""
+            if not content:
+                continue
+
+            try:
+                for finding in extract_findings(
+                    agent_name, content, shipment_ids, trends_by_shipment,
+                    profile_lookup=self.memory.get_feedback_profile
+                ):
+                    finding["schedule_variance_days"] = (variances or {}).get(
+                        finding["shipment_id"]
+                    )
+                    finding["finding_id"] = self.memory.record_finding(
+                        run_id=run_id,
+                        shipment_id=finding["shipment_id"],
+                        risk_domain=finding["risk_domain"],
+                        severity=finding["severity"],
+                        confidence=finding["confidence"],
+                        verdict_text=finding["verdict_text"],
+                        is_material=finding["is_material"],
+                        status=finding["status"],
+                        schedule_variance_days=finding["schedule_variance_days"],
+                        escalation_reason=finding.get("escalation_reason"),
+                        escalation_rationale=finding.get("escalation_rationale"),
+                        escalation_priority=finding.get("escalation_priority", 0)
+                    )
+
+                    # The chain: why this shipment was looked at, then the
+                    # steps the extractor assembled behind the judgment.
+                    recorder = ReasoningRecorder(finding["finding_id"])
+                    recorder.step(TRIAGE, self._triage_content(
+                        finding["shipment_id"],
+                        variances,
+                        trends_by_shipment.get(finding["shipment_id"])
+                    ))
+                    recorder.extend(finding.get("reasoning_steps"))
+                    recorder.flush(connection_string=self.connection_string)
+
+                    recorded.append(finding)
+            except Exception as e:
+                print(f"Error recording findings for {agent_name}: {e}")
+
+        print(f"Recorded {len(recorded)} finding(s) for monitor run {run_id}")
+
+        # Cross-shipment correlation runs last: it reads the findings this
+        # pass just wrote and layers a grouping on top of them. It never
+        # changes a finding's action, and a failure here costs nothing.
+        if run_id is not None:
+            try:
+                self.memory.analyze_correlations(run_id)
+            except Exception as e:
+                print(f"Error correlating run {run_id}: {e}")
+
+        return recorded
+
     async def _process_specific_risk_query(self, session, user_message, risk_type, conversation_id, session_id, original_message):
         """Process a specific risk query with thread ID tracking."""
         print(f"Processing specific risk query: {risk_type}")
@@ -1292,24 +1727,34 @@ class ChatbotManager:
         
         # Dictionary to store latest responses from agents
         latest_responses = {}
-        
+
         # Dictionary to store thread IDs
         thread_ids = {}
-        
-        # Get initial thread ID
-        if self.logging_plugin:
-            initial_thread_id = self.logging_plugin.log_agent_get_thread_id()
-            thread_ids['initial'] = initial_thread_id
-            print(f"Initial thread ID: {initial_thread_id}")
-        
-        # Add the user message to the chat
-        await chat.add_chat_message(user_message)
-        
+
+        # Open the monitor run for this pass
+        shipment_ids, shipment_variances = self._pass_schedule_state()
+        run_id = None
+        recorded_findings = []
+        pass_status = "complete"
+
         # Set a timeout for the entire process
         overall_timeout = 600  # 10 minutes total
         start_time = time.time()
-        
+
         try:
+            # The run is opened inside the try so that anything which can throw
+            # from here on is guaranteed to reach the finally that closes it.
+            run_id = self._start_monitor_run(notes=f"Specific risk pass: {risk_type}")
+
+            # Get initial thread ID
+            if self.logging_plugin:
+                initial_thread_id = self.logging_plugin.log_agent_get_thread_id()
+                thread_ids['initial'] = initial_thread_id
+                print(f"Initial thread ID: {initial_thread_id}")
+
+            # Add the user message to the chat
+            await self._add_chat_message_safe(chat, user_message)
+
             # Step 1: Get scheduler response
             try:
                 # Get thread ID before scheduler response
@@ -1352,6 +1797,7 @@ class ChatbotManager:
             
             # Check for cancellation
             if cancellation_token and cancellation_token.done():
+                pass_status = "failed"
                 return {
                     "status": "cancelled",
                     "error": "Operation was cancelled",
@@ -1430,12 +1876,21 @@ class ChatbotManager:
             
             # Check for cancellation
             if cancellation_token and cancellation_token.done():
+                pass_status = "failed"
                 return {
                     "status": "cancelled",
                     "error": "Operation was cancelled",
                     "conversation_id": conversation_id
                 }
             
+            # Step 3b: Persist the risk agent's judgment before reporting
+            recorded_findings = self._record_pass_findings(
+                run_id,
+                latest_responses,
+                shipment_ids,
+                shipment_variances
+            )
+
             # Step 4: Get reporting agent response (with thread ID context)
             try:
                 # Get thread ID before reporting agent response
@@ -1543,6 +1998,7 @@ class ChatbotManager:
             
             # Check for cancellation
             if cancellation_token and cancellation_token.done():
+                pass_status = "failed"
                 return {
                     "status": "cancelled",
                     "error": "Operation was cancelled",
@@ -1575,7 +2031,9 @@ class ChatbotManager:
             print(f"Error processing specific risk query: {e}")
             import traceback
             traceback.print_exc()
-            
+
+            pass_status = "failed"
+
             # Try to recover with what we have
             if latest_responses:
                 final_response = self._format_specific_risk_response(latest_responses, risk_type)
@@ -1590,6 +2048,17 @@ class ChatbotManager:
                     "error": f"Failed to process risk query: {str(e)}",
                     "conversation_id": conversation_id
                 }
+        finally:
+            # Close the monitor run however the pass ended
+            self._finish_monitor_run(
+                run_id,
+                shipments_checked=len(shipment_ids),
+                items_promoted=sum(
+                    1 for f in recorded_findings if f.get("status") == "escalated"
+                ),
+                status=pass_status,
+                notes=f"{risk_type} pass: {len(recorded_findings)} finding(s) recorded"
+            )
 
     async def force_report_generation(self, session, risk_type, latest_responses, conversation_id, session_id, original_message):
         """Force the reporting agent to generate a report when the normal flow hangs.
@@ -1623,28 +2092,10 @@ class ChatbotManager:
             
             # Try to get political risk data from the database if it's not in latest_responses
             if risk_type == POLITICAL_RISK_AGENT and risk_type not in available_data:
-                try:
-                    conn = pyodbc.connect(self.connection_string)
-                    cursor = conn.cursor()
-                    
-                    # Query to find the political risk agent response
-                    cursor.execute("""
-                        SELECT TOP 1 agent_output
-                        FROM dim_agent_event_log
-                        WHERE conversation_id = ? 
-                        AND agent_name = 'POLITICAL_RISK_AGENT'
-                        ORDER BY event_time DESC
-                    """, (conversation_id,))
-                    
-                    row = cursor.fetchone()
-                    if row and row[0]:
-                        available_data[POLITICAL_RISK_AGENT] = row[0].replace("POLITICAL_RISK_AGENT > ", "")
-                        print(f"Retrieved political risk data from database: {len(available_data[POLITICAL_RISK_AGENT])} characters")
-                    
-                    cursor.close()
-                    conn.close()
-                except Exception as db_error:
-                    print(f"Error retrieving political risk data from database: {db_error}")
+                raw_output = self._latest_agent_event_output(conversation_id, POLITICAL_RISK_AGENT)
+                if raw_output:
+                    available_data[POLITICAL_RISK_AGENT] = raw_output.replace("POLITICAL_RISK_AGENT > ", "")
+                    print(f"Retrieved political risk data from database: {len(available_data[POLITICAL_RISK_AGENT])} characters")
             
             # Create a simplified input for the reporting agent
             report_input = f"""
@@ -1709,66 +2160,55 @@ class ChatbotManager:
             ```
             """
             
-            # Set a strict timeout
-            try:
-                reporting_timeout = 120  # 2 minutes max
-                reporting_response = await asyncio.wait_for(
-                    reporting_agent.invoke(report_input),
-                    timeout=reporting_timeout
+            # Invoke the reporting agent directly, outside the group chat
+            reporting_response = await self._invoke_agent_directly(
+                reporting_agent, report_input, timeout=120
+            )
+
+            if reporting_response:
+                # Format the response
+                if not reporting_response.startswith("REPORTING_AGENT >"):
+                    formatted_response = f"REPORTING_AGENT > {reporting_response}"
+                else:
+                    formatted_response = reporting_response
+                
+                # Clean the response
+                cleaned_response = self._clean_report_output(formatted_response)
+                formatted_response = f"REPORTING_AGENT > {cleaned_response}"
+                
+                # Add to the latest responses
+                latest_responses[REPORTING_AGENT] = self._make_message(
+                    formatted_response,
+                    role=AuthorRole.ASSISTANT,
+                    name=REPORTING_AGENT
                 )
                 
-                if reporting_response:
-                    # Format the response
-                    if not reporting_response.startswith("REPORTING_AGENT >"):
-                        formatted_response = f"REPORTING_AGENT > {reporting_response}"
-                    else:
-                        formatted_response = reporting_response
-                    
-                    # Clean the response
-                    cleaned_response = self._clean_report_output(formatted_response)
-                    formatted_response = f"REPORTING_AGENT > {cleaned_response}"
-                    
-                    # Add to the latest responses
-                    latest_responses[REPORTING_AGENT] = ChatMessageContent(
-                        role=AuthorRole.ASSISTANT,
-                        name=REPORTING_AGENT,
-                        content=formatted_response
-                    )
-                    
-                    # Store the response in the event log
-                    await self._store_agent_output(
-                        session_id=session_id,
-                        agent_name=REPORTING_AGENT,
-                        agent_output=formatted_response,
-                        action="Emergency Report Generation"
-                    )
-                    
-                    # Log this action
-                    try:
-                        self.logging_plugin.log_agent_event(
-                            agent_name="SYSTEM",
-                            action="Emergency Report Generation",
-                            result_summary="Used emergency method to generate report due to hanging process",
-                            conversation_id=conversation_id,
-                            session_id=session_id,
-                            user_query=original_message,
-                            agent_output=formatted_response
-                        )
-                    except Exception as e:
-                        print(f"Error logging emergency report generation: {e}")
-                    
-                    return True
-                    
-            except asyncio.TimeoutError:
-                print(f"Emergency report generation timed out after {reporting_timeout} seconds")
-            except Exception as e:
-                print(f"Error during emergency report generation: {e}")
-                import traceback
-                traceback.print_exc()
+                # Store the response in the event log
+                await self._store_agent_output(
+                    session_id=session_id,
+                    agent_name=REPORTING_AGENT,
+                    agent_output=formatted_response,
+                    action="Emergency Report Generation"
+                )
                 
+                # Log this action
+                try:
+                    self.logging_plugin.log_agent_event(
+                        agent_name="SYSTEM",
+                        action="Emergency Report Generation",
+                        result_summary="Used emergency method to generate report due to hanging process",
+                        conversation_id=conversation_id,
+                        session_id=session_id,
+                        user_query=original_message,
+                        agent_output=formatted_response
+                    )
+                except Exception as e:
+                    print(f"Error logging emergency report generation: {e}")
+                
+                return True
+
         except Exception as e:
             print(f"Failed to force report generation: {e}")
-            import traceback
             traceback.print_exc()
             
         return False
@@ -1785,69 +2225,24 @@ class ChatbotManager:
         Returns:
             The scheduler response or None if timeout/error
         """
-        scheduler_response = None
-        scheduler_timeout = 420  # seconds
-        
-        try:
-            # Reset chat activity before invoking
-            await self.reset_chat_activity(chat)
-            
-            # Create a task to get scheduler response with timeout
-            async def get_response():
-                nonlocal scheduler_response
-                async for response in chat.invoke():
-                    # Check for cancellation
-                    if cancellation_token and cancellation_token.done():
-                        print("Scheduler processing cancelled via token")
-                        return
-                    
-                    if response and hasattr(response, 'name') and response.name == SCHEDULER_AGENT:
-                        scheduler_response = response
-                        latest_responses[SCHEDULER_AGENT] = response
-                        
-                        # Store the scheduler agent's output in the event log
-                        await self._store_agent_output(
-                            session_id=session_id,
-                            agent_name=SCHEDULER_AGENT,
-                            agent_output=response.content,
-                            action="Schedule Analysis"
-                        )
-                        
-                        return
-            
-            # Add retry mechanism
-            retry_count = 0
-            max_retries = 2
-            
-            while retry_count <= max_retries:
-                try:
-                    # Create a task for the operation
-                    scheduler_task = asyncio.create_task(get_response())
-                    
-                    # Track the task
-                    if session_id in self._session_tasks:
-                        self._session_tasks[session_id].append(scheduler_task)
-                    
-                    # Wait for scheduler response with timeout
-                    await asyncio.wait_for(scheduler_task, timeout=scheduler_timeout)
-                    break  # Success, exit the retry loop
-                except asyncio.TimeoutError:
-                    retry_count += 1
-                    if retry_count <= max_retries:
-                        print(f"Scheduler timeout, retry {retry_count}/{max_retries}")
-                        await asyncio.sleep(1)  # Brief pause before retry
-                    else:
-                        print(f"Scheduler agent timed out after {scheduler_timeout} seconds and {max_retries} retries")
-                finally:
-                    # Clean up the task reference
-                    if session_id in self._session_tasks and scheduler_task in self._session_tasks[session_id]:
-                        self._session_tasks[session_id].remove(scheduler_task)
-            
-        except Exception as e:
-            print(f"Error getting scheduler response: {e}")
-            import traceback
-            traceback.print_exc()
-        
+        scheduler_response = await self._invoke_agent_turn(
+            chat,
+            SCHEDULER_AGENT,
+            timeout=420,
+            cancellation_token=cancellation_token
+        )
+
+        if scheduler_response:
+            latest_responses[SCHEDULER_AGENT] = scheduler_response
+            await self._store_agent_output(
+                session_id=session_id,
+                agent_name=SCHEDULER_AGENT,
+                agent_output=scheduler_response.content,
+                action="Schedule Analysis"
+            )
+        else:
+            print("Scheduler agent produced no response")
+
         return scheduler_response
 
     def _extract_structured_data(self, scheduler_content):
@@ -1872,46 +2267,161 @@ class ChatbotManager:
             except Exception as e:
                 print(f"Error parsing JSON: {e}")
         
-        # If JSON extraction failed, create a simplified version
-        print("No JSON found, creating simplified data structure")
-        
-        # Extract key location information using regex
-        project_info = []
+        # The scheduler answered in prose. Rather than scraping that prose for
+        # shipment facts - which produced an empty equipmentItems list and left
+        # the risk agents with nothing to analyse - rebuild the payload from
+        # the schedule tables the pass already reads for its variances.
+        print("No JSON found in scheduler output, building handoff from schedule data")
+        structured_data = self._structured_data_from_schedule()
+        if structured_data:
+            return structured_data
+
+        # Last resort: the shape the risk agents expect, explicitly empty, so a
+        # missing handoff is visible rather than looking like "no risks found".
+        print("WARNING: no schedule data available for the risk agent handoff")
+        return json.dumps({
+            "projectInfo": [],
+            "manufacturingLocations": [],
+            "shippingPorts": [],
+            "receivingPorts": [],
+            "equipmentItems": [],
+            "dataAvailable": False
+        }, indent=2)
+
+    def _structured_data_from_schedule(self):
+        """Builds the risk-agent handoff payload straight from schedule data.
+
+        Returns the same shape the scheduler is asked to emit, filled from
+        fact_p6_schedule / fact_equipment_milestone_schedule, so every shipment
+        carries its real origin, destination, dates and variance regardless of
+        how the scheduler chose to write its answer.
+
+        Returns:
+            str: The payload as JSON, or None if no schedule rows are readable.
+        """
+        if not self.schedule_plugin:
+            return None
+
+        try:
+            rows = json.loads(self.schedule_plugin.get_schedule_comparison_data())
+        except Exception as e:
+            print(f"Error reading schedule data for handoff: {e}")
+            return None
+
+        if isinstance(rows, dict) or not rows:
+            print(f"No usable schedule rows for handoff: {rows if isinstance(rows, dict) else 'empty'}")
+            return None
+
+        equipment_items = []
+        seen_codes = set()
+        projects = {}
         manufacturing_locations = []
         shipping_ports = []
         receiving_ports = []
-        equipment_items = []
-        
-        # Try to extract project info
-        project_match = re.search(r'Project\s+(\w+).*?(?:located|in)\s+(\w+)', scheduler_content, re.IGNORECASE)
-        if project_match:
-            project_info.append({"name": project_match.group(1), "location": project_match.group(2)})
-        
-        # Try to extract manufacturing locations
-        manufacturing_matches = re.findall(r'Manufacturing\s+(?:Location|Hub):\s*([^,\n]+)', scheduler_content, re.IGNORECASE)
-        if manufacturing_matches:
-            manufacturing_locations.extend(manufacturing_matches)
-        
-        # Try to extract shipping ports
-        shipping_matches = re.findall(r'Shipping\s+Ports?:.*?([A-Za-z]+,\s*[A-Za-z]+)', scheduler_content, re.IGNORECASE)
-        if shipping_matches:
-            shipping_ports.extend(shipping_matches)
-        
-        # Try to extract receiving ports
-        receiving_matches = re.findall(r'Receiving\s+Ports?:.*?([A-Za-z]+)', scheduler_content, re.IGNORECASE)
-        if receiving_matches:
-            receiving_ports.extend(receiving_matches)
-        
-        # Create simplified JSON
-        simplified_data = {
-            "projectInfo": project_info if project_info else [{"name": "Project", "location": "Unknown"}],
+
+        def remember(collection, value):
+            value = (value or "").strip()
+            if value and value not in collection:
+                collection.append(value)
+
+        for row in rows:
+            code = str(row.get("equipment_code") or "").strip()
+            if not code or code in seen_codes:
+                continue
+            seen_codes.add(code)
+
+            variance = row.get("days_variance")
+            try:
+                variance = int(variance)
+            except (TypeError, ValueError):
+                variance = None
+
+            origin = (row.get("manufacturing_location") or "").strip()
+            destination = (row.get("project_country") or "").strip()
+
+            equipment_items.append({
+                "code": code,
+                "name": (row.get("equipment_name") or "").strip(),
+                "type": (row.get("equipment_type") or "").strip(),
+                "origin": origin,
+                "destination": destination,
+                "supplier": (row.get("supplier_name") or "").strip(),
+                "shippingPort": (row.get("shipping_port") or "").strip(),
+                "receivingPort": (row.get("receiving_port") or "").strip(),
+                "logisticsMethod": (row.get("logistics_method") or "").strip(),
+                "p6DueDate": str(row.get("p6_schedule_due_date") or ""),
+                "deliveryDate": str(row.get("equipment_milestone_due_date") or ""),
+                "variance": variance,
+                "status": "On plan" if variance in (0, None) else (
+                    f"{variance} day(s) late" if variance > 0 else f"{abs(variance)} day(s) ahead"
+                )
+            })
+
+            project_name = (row.get("project_name") or "").strip()
+            if project_name and project_name not in projects:
+                projects[project_name] = {
+                    "name": project_name,
+                    "location": (row.get("project_location") or destination or "").strip()
+                }
+
+            remember(manufacturing_locations, origin)
+            remember(shipping_ports, row.get("shipping_port"))
+            remember(receiving_ports, row.get("receiving_port"))
+
+        if not equipment_items:
+            return None
+
+        payload = {
+            "projectInfo": list(projects.values()),
             "manufacturingLocations": manufacturing_locations,
             "shippingPorts": shipping_ports,
             "receivingPorts": receiving_ports,
-            "equipmentItems": equipment_items
+            "equipmentItems": equipment_items,
+            "searchQuery": self._handoff_search_queries(
+                manufacturing_locations, receiving_ports, shipping_ports, equipment_items
+            ),
+            "dataAvailable": True
         }
-        
-        return json.dumps(simplified_data, indent=2)
+
+        print(
+            f"Built handoff for {len(equipment_items)} shipment(s): "
+            f"{', '.join(i['code'] for i in equipment_items)}"
+        )
+        return json.dumps(payload, indent=2)
+
+    @staticmethod
+    def _location_country(location):
+        """Takes the country off the end of a stored address.
+
+        Manufacturing locations are held as full street addresses, which make
+        noisy search terms, and the country is the part a risk agent actually
+        searches on.
+        """
+        parts = [p.strip() for p in (location or "").split(",") if p.strip()]
+        return parts[-1] if parts else ""
+
+    def _handoff_search_queries(self, manufacturing_locations, receiving_ports, shipping_ports, equipment_items):
+        """Fills in the search queries the risk agents run, from real values."""
+        origin = (
+            self._location_country(manufacturing_locations[0])
+            if manufacturing_locations else ""
+        ) or "manufacturing country"
+        destination = equipment_items[0].get("destination") or "destination country"
+        shipping_port = shipping_ports[0] if shipping_ports else "origin port"
+        receiving_port = receiving_ports[0] if receiving_ports else "destination port"
+        equipment_type = equipment_items[0].get("type") or "industrial equipment"
+
+        return {
+            "political": (
+                f"Political risks manufacturing exports {origin} to {destination} "
+                f"{equipment_type} current issues"
+            ),
+            "tariff": f"{origin} {destination} tariffs {equipment_type} trade agreements",
+            "logistics": (
+                f"{shipping_port} to {receiving_port} shipping route issues "
+                f"logistics current delays"
+            )
+        }
     
     async def _get_risk_agent_response(self, chat, risk_type, structured_data, latest_responses, session_id, cancellation_token):
         """Get a risk agent's response with special handling for political risk citations.
@@ -1933,17 +2443,14 @@ class ChatbotManager:
     ```"""
         
         # Create a message for the risk agent
-        risk_agent_message = ChatMessageContent(
+        risk_agent_message = self._make_message(
+            concise_message,
             role=AuthorRole.ASSISTANT,
-            name=SCHEDULER_AGENT,
-            content=concise_message
+            name=SCHEDULER_AGENT
         )
-        
+
         # Add the message to the chat
-        await chat.add_chat_message(risk_agent_message)
-        
-        # Reset chat activity if needed
-        await self.reset_chat_activity(chat)
+        await self._add_chat_message_safe(chat, risk_agent_message)
         
         # Try to get the thread ID for political risk agent
         thread_id = None
@@ -1970,152 +2477,30 @@ class ChatbotManager:
             except Exception as e:
                 print(f"Error getting thread ID for political risk agent: {e}")
         
-        # Risk agent response timeout
-        risk_timeout = 420  # seconds
-        
-        try:
-            # Create a task to get risk agent response with timeout
-            async def get_response():
-                interim_message_received = False
-                
-                async for response in chat.invoke():
-                    # Check for cancellation
-                    if cancellation_token and cancellation_token.done():
-                        print(f"{risk_type} processing cancelled via token")
-                        return
-                            
-                    if response and hasattr(response, 'name') and response.name == risk_type:
-                        risk_content = response.content
-                        
-                        # More robust check for interim messages
-                        if (len(risk_content) < 500 and 
-                            ("will provide" in risk_content.lower() or 
-                            "analyzing" in risk_content.lower() or
-                            "working on" in risk_content.lower() or
-                            "processing" in risk_content.lower() or
-                            "searching" in risk_content.lower() or
-                            "retrieving" in risk_content.lower())):
-                            print(f"Received interim message from {risk_type}, continuing to wait for full response")
-                            
-                            interim_message_received = True
-                            
-                            # Store the interim message but continue waiting
-                            latest_responses[f"{risk_type}_interim"] = response
-                            
-                            # Store the interim message in the event log
-                            await self._store_agent_output(
-                                session_id=session_id,
-                                agent_name=f"{risk_type}_interim",
-                                agent_output=risk_content,
-                                action="Interim Response"
-                            )
-                            
-                            # Don't process JSON data for interim messages
-                            continue
-                        
-                        # If we've received an interim message and now have a substantial response
-                        # or if this is just a substantial response directly
-                        if interim_message_received or len(risk_content) > 300:
-                            latest_responses[risk_type] = response
-                            
-                            # Store the standard output in the event log
-                            await self._store_agent_output(
-                                session_id=session_id,
-                                agent_name=risk_type,
-                                agent_output=risk_content,
-                                action="Complete Analysis"
-                            )
-                            
-                            # Special handling for political risk agent
-                            if risk_type == POLITICAL_RISK_AGENT:
-                                try:
-                                    # Use the political risk JSON plugin
-                                    political_risk_json_plugin = self.political_risk_json_plugin
-                                    
-                                    if political_risk_json_plugin:
-                                        try:
-                                            result = political_risk_json_plugin.store_political_json_output_agent_event(
-                                                risk_content,
-                                                POLITICAL_RISK_AGENT,
-                                                self.chat_sessions[session_id]["conversation_id"],
-                                                session_id
-                                            )
-                                            print(f"Stored political risk JSON using plugin: {result}")
-                                        except Exception as json_e:
-                                            print(f"Error storing political risk JSON data: {json_e}")
-                                            import traceback
-                                            traceback.print_exc()
-                                    else:
-                                        print("Political risk JSON plugin not found")
-                                        
-                                    # If we have a thread ID, get citations
-                                    if thread_id:
-                                        try:
-                                            # Get citations after a brief delay to ensure they're available
-                                            await asyncio.sleep(1)
-                                            citations = await self._get_citations_from_thread(thread_id)
-                                            if citations:
-                                                print(f"Found {len(citations)} citations in political risk response")
-                                                
-                                                # Store the citations in the session
-                                                if session_id in self.chat_sessions:
-                                                    self.chat_sessions[session_id]['political_risk_citations'] = citations
-                                                    print(f"Stored {len(citations)} citations in session {session_id}")
-                                        except Exception as citation_err:
-                                            print(f"Error getting citations: {citation_err}")
-                                            import traceback
-                                            traceback.print_exc()
-                                except Exception as e:
-                                    print(f"Error processing political risk JSON: {e}")
-                                    import traceback
-                                    traceback.print_exc()
-                            
-                            return
-            
-            # Add retry logic for risk agent
-            retry_count = 0
-            max_retries = 2
-            
-            while retry_count <= max_retries:
-                try:
-                    # Create a task for the operation
-                    risk_task = asyncio.create_task(get_response())
-                    
-                    # Track the task
-                    if session_id in self._session_tasks:
-                        self._session_tasks[session_id].append(risk_task)
-                    
-                    # Wait for risk agent response with timeout
-                    await asyncio.wait_for(risk_task, timeout=risk_timeout)
-                    print(f"Received response from {risk_type}")
-                    break  # Success, exit the retry loop
-                except asyncio.TimeoutError:
-                    retry_count += 1
-                    if retry_count <= max_retries:
-                        print(f"{risk_type} timeout, retry {retry_count}/{max_retries}")
-                        await asyncio.sleep(1)  # Brief pause before retry
-                    else:
-                        print(f"Risk agent {risk_type} timed out after {risk_timeout} seconds and {max_retries} retries")
-                except Exception as e:
-                    retry_count += 1
-                    print(f"Error in risk agent {risk_type}: {e}")
-                    
-                    if retry_count <= max_retries:
-                        print(f"Retrying {retry_count}/{max_retries}...")
-                        await asyncio.sleep(1)  # Brief pause before retry
-                    else:
-                        print(f"Risk agent {risk_type} failed after {max_retries} retries")
-                        import traceback
-                        traceback.print_exc()
-                finally:
-                    # Clean up the task reference
-                    if session_id in self._session_tasks and risk_task in self._session_tasks[session_id]:
-                        self._session_tasks[session_id].remove(risk_task)
-            
-        except Exception as e:
-            print(f"Error getting risk agent response: {e}")
-            import traceback
-            traceback.print_exc()
+        print(f"--- {risk_type} turn starting ---")
+        response = await self._invoke_agent_turn(
+            chat,
+            risk_type,
+            timeout=420,
+            cancellation_token=cancellation_token,
+            on_message=self._risk_message_filter(risk_type, session_id, latest_responses)
+        )
+
+        if response:
+            latest_responses[risk_type] = response
+            print(f"{risk_type} responded with {len(response.content or '')} chars")
+
+            await self._store_agent_output(
+                session_id=session_id,
+                agent_name=risk_type,
+                agent_output=response.content,
+                action="Complete Analysis"
+            )
+
+            if risk_type == POLITICAL_RISK_AGENT:
+                await self._capture_political_risk_extras(
+                    response.content, thread_id, session_id
+                )
         
         # Return the most substantial response available
         if risk_type in latest_responses:
@@ -2185,36 +2570,16 @@ class ChatbotManager:
         # Get political risk data from the event log if available
         political_risk_data = None
         if risk_type == POLITICAL_RISK_AGENT:
-            try:
-                # Get the conversation ID
-                conversation_id = self.chat_sessions[session_id]["conversation_id"]
-                
-                # Query the event log for political risk JSON data
-                conn = pyodbc.connect(self.connection_string)
-                cursor = conn.cursor()
-                
-                # Look for political risk JSON data for this conversation
-                cursor.execute("""
-                    SELECT TOP 1 agent_output
-                    FROM dim_agent_event_log
-                    WHERE agent_name = 'POLITICAL_RISK_AGENT'
-                    AND action = 'Political Risk JSON Data'
-                    AND conversation_id = ?
-                    ORDER BY event_time DESC
-                """, (conversation_id,))
-                
-                row = cursor.fetchone()
-                if row and row[0]:
-                    try:
-                        political_risk_data = json.loads(row[0])
-                        print(f"Retrieved political risk JSON data with {len(political_risk_data.get('political_risks', []))} risks")
-                    except:
-                        print("Error parsing political risk JSON data")
-                
-                cursor.close()
-                conn.close()
-            except Exception as e:
-                print(f"Error retrieving political risk data: {e}")
+            conversation_id = self.chat_sessions[session_id]["conversation_id"]
+            raw_json = self._latest_agent_event_output(
+                conversation_id, POLITICAL_RISK_AGENT, action="Political Risk JSON Data"
+            )
+            if raw_json:
+                try:
+                    political_risk_data = json.loads(raw_json)
+                    print(f"Retrieved political risk JSON data with {len(political_risk_data.get('political_risks', []))} risks")
+                except Exception as e:
+                    print(f"Error parsing political risk JSON data: {e}")
         
         # Create additional context for the reporting agent if political risk data is available
         additional_context = ""
@@ -2245,127 +2610,62 @@ class ChatbotManager:
                 risk_content += additional_context
             
             # Create the message
-            reporting_agent_message = ChatMessageContent(
+            reporting_agent_message = self._make_message(
+                risk_content,
                 role=AuthorRole.ASSISTANT,
-                name=risk_type,
-                content=risk_content
+                name=risk_type
             )
         else:
             # If no risk agent response, create a placeholder directing to scheduler data
             scheduler_content = ""
             if SCHEDULER_AGENT in latest_responses:
                 scheduler_content = f"See the scheduler output for relevant schedule data: {latest_responses[SCHEDULER_AGENT].content[:100]}..."
-                
-            reporting_agent_message = ChatMessageContent(
+
+            reporting_agent_message = self._make_message(
+                f"{risk_type} > Creating report based on available data. {scheduler_content}",
                 role=AuthorRole.ASSISTANT,
-                name=risk_type,
-                content=f"{risk_type} > Creating report based on available data. {scheduler_content}"
+                name=risk_type
             )
-        
+
         # Add the message to the chat
-        await chat.add_chat_message(reporting_agent_message)
-        
-        # Reporting agent timeout
-        reporting_timeout = 420  # seconds
-        
-        try:
-            # Create a task to get reporting agent response with timeout
-            async def get_response():
-                response_found = False
-                async for response in chat.invoke():
-                    # Check for cancellation
-                    if cancellation_token and cancellation_token.done():
-                        print("Reporting agent processing cancelled via token")
-                        return
-                    
-                    if response and hasattr(response, 'name') and response.name == REPORTING_AGENT:
-                        latest_responses[REPORTING_AGENT] = response
-                        response_found = True
-                        
-                        # Store the reporting agent's output in the event log
-                        await self._store_agent_output(
-                            session_id=session_id,
-                            agent_name=REPORTING_AGENT,
-                            agent_output=response.content,
-                            action="Comprehensive Report"
-                        )
-                        
-                        return
-                
-                # If we got here and no response was found, the chat might have terminated early
-                if not response_found:
-                    print("Chat terminated without reporting agent response, will try direct agent invocation")
-                    raise Exception("No reporting agent response received")
-            
-            # Add retry logic for reporting agent
-            retry_count = 0
-            max_retries = 2
-            
-            while retry_count <= max_retries:
-                try:
-                    # Create a task for the operation
-                    reporting_task = asyncio.create_task(get_response())
-                    
-                    # Track the task
-                    if session_id in self._session_tasks:
-                        self._session_tasks[session_id].append(reporting_task)
-                    
-                    # Wait for reporting agent response with timeout
-                    await asyncio.wait_for(reporting_task, timeout=reporting_timeout)
-                    print("Reporting agent responded successfully")
-                    break  # Success, exit the retry loop
-                except asyncio.TimeoutError:
-                    retry_count += 1
-                    if retry_count <= max_retries:
-                        print(f"Reporting agent timeout, retry {retry_count}/{max_retries}")
-                        await asyncio.sleep(1)  # Brief pause before retry
-                    else:
-                        print(f"Reporting agent timed out after {reporting_timeout} seconds and {max_retries} retries")
-                        # Fall back to direct agent invocation
-                        conversation_id = self.chat_sessions[session_id]["conversation_id"]
-                        original_message = "Generate comprehensive report"  # Default message
-                        await self.generate_report_directly(
-                            session, 
-                            risk_type, 
-                            latest_responses, 
-                            conversation_id, 
-                            session_id, 
-                            original_message
-                        )
-                except Exception as e:
-                    # If chat is already complete, try direct agent invocation
-                    if "Chat is already complete" in str(e) or "No reporting agent response received" in str(e):
-                        print("Chat already complete or no response, will try direct agent invocation")
-                        conversation_id = self.chat_sessions[session_id]["conversation_id"]
-                        original_message = "Generate comprehensive report"  # Default message
-                        direct_success = await self.generate_report_directly(
-                            session, 
-                            risk_type, 
-                            latest_responses, 
-                            conversation_id, 
-                            session_id, 
-                            original_message
-                        )
-                        if direct_success:
-                            print("Successfully generated report via direct invocation")
-                            break
-                            
-                    retry_count += 1
-                    if retry_count <= max_retries:
-                        print(f"Reporting agent error, retry {retry_count}/{max_retries}: {e}")
-                        await asyncio.sleep(1)  # Brief pause before retry
-                    else:
-                        print(f"Reporting agent failed after {max_retries} retries: {e}")
-                finally:
-                    # Clean up the task reference
-                    if session_id in self._session_tasks and reporting_task in self._session_tasks[session_id]:
-                        self._session_tasks[session_id].remove(reporting_task)
-            
-        except Exception as e:
-            print(f"Error getting reporting agent response: {e}")
-            import traceback
-            traceback.print_exc()
-        
+        await self._add_chat_message_safe(chat, reporting_agent_message)
+
+        print(f"--- {REPORTING_AGENT} turn starting ---")
+        response = await self._invoke_agent_turn(
+            chat,
+            REPORTING_AGENT,
+            timeout=420,
+            cancellation_token=cancellation_token
+        )
+
+        if response:
+            latest_responses[REPORTING_AGENT] = response
+            print(f"{REPORTING_AGENT} responded with {len(response.content or '')} chars")
+            await self._store_agent_output(
+                session_id=session_id,
+                agent_name=REPORTING_AGENT,
+                agent_output=response.content,
+                action="Comprehensive Report"
+            )
+        else:
+            # The group chat produced nothing, so invoke the reporting agent
+            # directly with the verdicts already collected.
+            print("Reporting agent produced no response, trying direct invocation")
+            try:
+                conversation_id = self.chat_sessions[session_id]["conversation_id"]
+                if await self.generate_report_directly(
+                    session,
+                    risk_type,
+                    latest_responses,
+                    conversation_id,
+                    session_id,
+                    "Generate comprehensive report"
+                ):
+                    print("Successfully generated report via direct invocation")
+            except Exception as e:
+                print(f"Error generating report directly: {e}")
+                traceback.print_exc()
+
         return latest_responses.get(REPORTING_AGENT)
 
     def _format_specific_risk_response(self, latest_responses, risk_type):
@@ -2423,20 +2723,33 @@ class ChatbotManager:
         # If no responses were collected, provide a fallback
         return "I'm sorry, I couldn't analyze the specific risk at this time. Please try again."
 
-    async def _process_comprehensive_risk_query(self, session, user_message, conversation_id, session_id, original_message):
+    async def _process_comprehensive_risk_query(self, session, user_message, conversation_id, session_id,
+                                                original_message, shipment_id=None, domains=None):
         """Process a comprehensive risk query using parallel execution.
-        
+
+        This is also the engine behind run_focused_pass: passing shipment_id
+        and/or domains narrows an otherwise identical pass to one shipment
+        and/or fewer risk lenses. Every step - scheduler, risk agent turns,
+        finding extraction, escalation, reasoning trace, correlation,
+        reporting, run lifecycle - is the same code path either way; only how
+        much of the fleet and how many lenses get run changes.
+
         Args:
             session: The session data
             user_message: The formatted user message
             conversation_id: The conversation ID
             session_id: The session ID
             original_message: The original user message
+            shipment_id: If given, the pass covers only this shipment instead
+                of the whole fleet.
+            domains: If given, only these risk agents take a turn instead of
+                all three.
             
         Returns:
             dict: The response data
         """
-        print("Processing comprehensive risk query")
+        focused = shipment_id is not None or domains is not None
+        print("Processing focused risk query" if focused else "Processing comprehensive risk query")
         
         # Get the parallel chat and cancellation token
         chat = session["parallel_chat"]
@@ -2445,13 +2758,36 @@ class ChatbotManager:
         # Dictionary to store latest responses from agents
         latest_responses = {}
         
-        # List of risk agents to process in parallel
-        risk_agents = [POLITICAL_RISK_AGENT, TARIFF_RISK_AGENT, LOGISTICS_RISK_AGENT]
-        
-        # Add the user message to the chat
-        await chat.add_chat_message(user_message)
-        
+        # The risk agents take the chat in turns, in this order
+        risk_agents = domains or [POLITICAL_RISK_AGENT, TARIFF_RISK_AGENT, LOGISTICS_RISK_AGENT]
+
+        shipment_ids, shipment_variances = self._pass_schedule_state()
+        if shipment_id is not None:
+            if shipment_id not in shipment_ids:
+                return {
+                    "status": "error",
+                    "error": f"Unknown shipment_id {shipment_id!r}; known shipments: {shipment_ids}",
+                    "conversation_id": conversation_id
+                }
+            shipment_ids = [shipment_id]
+
+        run_id = None
+        recorded_findings = []
+        pass_status = "complete"
+
         try:
+            # The run is opened inside the try so that anything which can throw
+            # from here on is guaranteed to reach the finally that closes it.
+            run_id = self._start_monitor_run(
+                notes=(
+                    f"Focused pass: {shipment_id} ({'/'.join(risk_agents)})"
+                    if focused else "Comprehensive risk pass"
+                )
+            )
+
+            # Add the user message to the chat
+            await self._add_chat_message_safe(chat, user_message)
+
             # Step 1: Get scheduler response
             scheduler_response = await self._get_scheduler_response(
                 chat, 
@@ -2462,6 +2798,7 @@ class ChatbotManager:
             
             # Check for cancellation
             if cancellation_token and cancellation_token.done():
+                pass_status = "failed"
                 return {
                     "status": "cancelled",
                     "error": "Operation was cancelled",
@@ -2471,7 +2808,12 @@ class ChatbotManager:
             if SCHEDULER_AGENT in latest_responses:
                 # Extract structured data for risk agents
                 structured_data = self._extract_structured_data(latest_responses[SCHEDULER_AGENT].content)
-                
+
+                if shipment_id is not None:
+                    # Narrow the payload every risk agent reads down to one
+                    # shipment - the main token saving of a focused pass.
+                    structured_data = self._narrow_structured_data(structured_data, shipment_id)
+
                 # Use structured data for risk agents
                 concise_message = f"""SCHEDULER_AGENT > ```json
 {structured_data}
@@ -2480,8 +2822,8 @@ class ChatbotManager:
                 # Replace the original message with the concise one
                 latest_responses[SCHEDULER_AGENT].content = concise_message
                 
-                # Process risk agents in parallel
-                await self._process_risk_agents_in_parallel(
+                # Each risk agent takes a full turn on the shared chat
+                await self._process_risk_agents_in_turn(
                     chat, 
                     risk_agents, 
                     latest_responses,
@@ -2491,12 +2833,29 @@ class ChatbotManager:
                 
                 # Check for cancellation
                 if cancellation_token and cancellation_token.done():
+                    pass_status = "failed"
                     return {
                         "status": "cancelled",
                         "error": "Operation was cancelled",
                         "conversation_id": conversation_id
                     }
                 
+                # Persist every risk agent's judgment before reporting
+                recorded_findings = self._record_pass_findings(
+                    run_id,
+                    latest_responses,
+                    shipment_ids,
+                    shipment_variances
+                )
+
+                # A pass whose risk agents never spoke analysed nothing, no
+                # matter how cleanly the rest of it ran. Recording that as a
+                # complete pass is what let the previous failure look like a
+                # successful sweep that simply found nothing.
+                if not any(agent in latest_responses for agent in risk_agents):
+                    pass_status = "failed"
+                    print("WARNING: no risk agent produced a verdict in this pass")
+
                 # Get reporting agent response
                 await self._get_comprehensive_reporting_response(
                     chat, 
@@ -2510,6 +2869,7 @@ class ChatbotManager:
             else:
                 # If no scheduler response, fall back to standard processing
                 print("No scheduler response, falling back to standard processing")
+                pass_status = "failed"
                 await self._process_with_timeout(
                     chat, 
                     latest_responses, 
@@ -2528,9 +2888,10 @@ class ChatbotManager:
             
         except Exception as e:
             print(f"Error processing comprehensive risk query: {e}")
-            import traceback
             traceback.print_exc()
-            
+
+            pass_status = "failed"
+
             # Try to recover with what we have
             if latest_responses:
                 final_response = self._format_comprehensive_risk_response(latest_responses)
@@ -2545,50 +2906,308 @@ class ChatbotManager:
                     "error": f"Failed to process comprehensive risk query: {str(e)}",
                     "conversation_id": conversation_id
                 }
-    
+        finally:
+            # Close the monitor run however the pass ended
+            responded = [a for a in risk_agents if a in latest_responses]
+            label = f"Focused pass on {shipment_id}" if focused else "Comprehensive pass"
+            self._finish_monitor_run(
+                run_id,
+                shipments_checked=len(shipment_ids),
+                items_promoted=sum(
+                    1 for f in recorded_findings if f.get("status") == "escalated"
+                ),
+                status=pass_status,
+                notes=(
+                    f"{label}: {len(recorded_findings)} finding(s) recorded; "
+                    f"{len(responded)}/{len(risk_agents)} risk agent(s) reported"
+                    + (f" ({', '.join(responded)})" if responded else "")
+                )
+            )
+
+    @staticmethod
+    def _narrow_structured_data(structured_data, shipment_id):
+        """Filters a scheduler handoff payload down to one shipment.
+
+        Keeps the exact JSON contract every risk agent already parses; only
+        equipmentItems is filtered, so a focused pass sends one shipment's
+        worth of facts instead of the whole fleet's.
+        """
+        try:
+            data = json.loads(structured_data)
+        except Exception as e:
+            print(f"Could not narrow structured data to {shipment_id}, sending it as-is: {e}")
+            return structured_data
+
+        items = data.get("equipmentItems") or []
+        matching = [item for item in items if str(item.get("code")) == str(shipment_id)]
+        if matching:
+            data["equipmentItems"] = matching
+        else:
+            print(f"WARNING: shipment {shipment_id} not found in scheduler output, sending it unfiltered")
+        return json.dumps(data, indent=2)
+
+    async def run_focused_pass(self, shipment_id=None, domains=None, session_id=None):
+        """Runs one shipment through one or two risk lenses on the real pipeline.
+
+        This is the cheap, demo-sized pass: scheduler -> the chosen risk
+        agent(s) -> finding extraction -> escalation policy -> reasoning
+        trace -> correlation -> reporting, all through the exact same code
+        _process_comprehensive_risk_query already runs for a full fleet
+        sweep. Nothing about how a finding is scored or recorded is
+        different; only the scope is narrower, which is what keeps the
+        model-call count down for a live demo on a limited API budget.
+
+        Args:
+            shipment_id: Which shipment to analyze. Defaults to the shipment
+                with the largest schedule variance (the most behind plan) in
+                this pass's schedule read - the natural "most interesting"
+                shipment for a demo.
+            domains: Risk agent names to run, in order. Defaults to
+                [LOGISTICS_RISK_AGENT, POLITICAL_RISK_AGENT].
+            session_id: Reuses an existing initialized session if given,
+                otherwise a temporary one is created and closed afterward.
+
+        Returns:
+            dict: The same shape process_message returns, plus
+                shipment_id and domains for the caller's own logging.
+        """
+        domains = domains or [LOGISTICS_RISK_AGENT, POLITICAL_RISK_AGENT]
+        valid_domains = {POLITICAL_RISK_AGENT, TARIFF_RISK_AGENT, LOGISTICS_RISK_AGENT}
+        unknown = [d for d in domains if d not in valid_domains]
+        if unknown:
+            raise ValueError(f"Unknown risk domain(s): {unknown}; must be one of {sorted(valid_domains)}")
+
+        all_shipment_ids, shipment_variances = self._pass_schedule_state()
+        if not all_shipment_ids:
+            return {"status": "error", "error": "No schedule data available for a focused pass"}
+
+        if shipment_id is None:
+            # Highest variance = furthest behind plan, i.e. the shipment a
+            # demo most wants to show risk agents catching. A negative
+            # variance means ahead of schedule, so this is a plain max, not
+            # a max of absolute value.
+            shipment_id = max(all_shipment_ids, key=lambda sid: shipment_variances.get(sid, float("-inf")))
+        elif shipment_id not in all_shipment_ids:
+            return {
+                "status": "error",
+                "error": f"Unknown shipment_id {shipment_id!r}; known shipments: {all_shipment_ids}"
+            }
+
+        owns_session = session_id is None
+        session_id = session_id or f"focused-pass-{uuid.uuid4()}"
+
+        if session_id not in self._processing_locks:
+            self._processing_locks[session_id] = asyncio.Lock()
+
+        print(
+            f"Focused pass starting: shipment {shipment_id} through "
+            f"{', '.join(d.replace('_AGENT', '') for d in domains)}"
+        )
+
+        focus_text = (
+            f"Run a focused risk analysis on shipment {shipment_id} only, covering "
+            f"{' and '.join(d.replace('_RISK_AGENT', '').title() for d in domains)} risk. "
+            "Do not analyze any other shipment."
+        )
+
+        async with self._processing_locks[session_id]:
+            try:
+                session = await self._prepare_session(session_id)
+                if "status" in session and session["status"] == "error":
+                    return session
+
+                conversation_id = session.get("conversation_id", str(uuid.uuid4()))
+                model_deployment_name = session.get("model_deployment_name", "unknown")
+
+                await self._log_user_query(conversation_id, session_id, focus_text)
+
+                user_message = self._create_user_message(
+                    focus_text, conversation_id, session_id, model_deployment_name
+                )
+
+                response = await self._process_comprehensive_risk_query(
+                    session, user_message, conversation_id, session_id, focus_text,
+                    shipment_id=shipment_id, domains=domains
+                )
+                response["shipment_id"] = shipment_id
+                response["domains"] = domains
+
+                await self._log_assistant_response(
+                    conversation_id, session_id, focus_text, response.get("response", "")
+                )
+
+                return response
+            except Exception as e:
+                return await self._handle_process_message_error(e, session_id, focus_text, None)
+            finally:
+                await self._clean_up_after_processing(session_id)
+                if owns_session:
+                    try:
+                        await self.close_session(session_id)
+                    except Exception as e:
+                        print(f"Error closing focused-pass session {session_id}: {e}")
+
     async def _process_risk_agents_in_parallel(self, chat, risk_agents, latest_responses, session_id, cancellation_token):
-        """Process risk agents in parallel.
-        
+        """Kept for callers of the old name. See _process_risk_agents_in_turn."""
+        return await self._process_risk_agents_in_turn(
+            chat, risk_agents, latest_responses, session_id, cancellation_token
+        )
+
+    async def _process_risk_agents_in_turn(self, chat, risk_agents, latest_responses, session_id, cancellation_token):
+        """Runs each risk agent, one full turn at a time, on the shared chat.
+
+        These agents used to be launched together with asyncio.gather against a
+        single AgentGroupChat. Only one of them could hold the chat's activity
+        flag, so the other two died on entry with "Unable to proceed while
+        another agent is active" and never produced a verdict to extract
+        findings from. A chat is a single-threaded conversation; the agents take
+        it in turns instead, which also lets each one read the previous
+        agent's verdict.
+
         Args:
             chat: The chat object
-            risk_agents: List of risk agent types
+            risk_agents: Risk agent names, in the order they should run
             latest_responses: Dictionary to store the latest responses
             session_id: The session ID
             cancellation_token: Cancellation token
         """
-        # Create tasks for parallel execution of risk agents with timeouts
-        risk_tasks = []
-        for risk_agent in risk_agents:
-            # Create a task for each risk agent using rate limiter
-            task = asyncio.create_task(
-                self.process_agent_with_rate_limit(
-                    chat=chat,
-                    agent_name=risk_agent,
-                    message_content=latest_responses[SCHEDULER_AGENT].content
-                )
+        # The scheduler payload goes in once, as the handoff every risk agent
+        # reads, rather than once per agent as the parallel version did.
+        await self._add_chat_message_safe(
+            chat,
+            self._make_message(
+                latest_responses[SCHEDULER_AGENT].content,
+                role=AuthorRole.ASSISTANT,
+                name=SCHEDULER_AGENT
             )
-            risk_tasks.append(task)
-            
-            # Track the task
-            if session_id in self._session_tasks:
-                self._session_tasks[session_id].append(task)
-        
-        # Execute all risk agents in parallel with rate limiting
+        )
+
+        for risk_agent in risk_agents:
+            if cancellation_token is not None and cancellation_token.done():
+                print(f"Skipping {risk_agent}: pass was cancelled")
+                break
+
+            print(f"--- {risk_agent} turn starting ---")
+            response = await self._run_agent_turn_rate_limited(
+                chat,
+                risk_agent,
+                timeout=420,
+                cancellation_token=cancellation_token,
+                on_message=self._risk_message_filter(risk_agent, session_id, latest_responses)
+            )
+
+            if not response:
+                # The turn ended (timeout, or the group chat had nothing more
+                # to give) before a reply cleared the interim-message filter.
+                # That filter's job is to skip acknowledgements, not to throw
+                # away a real verdict - if the agent's last stored message
+                # actually carries one (a finding_json block, or is simply
+                # long enough to be an analysis rather than a "still working"
+                # note), use it rather than recording nothing for this agent.
+                response = latest_responses.pop(f"{risk_agent}_interim", None)
+                if response and self._looks_like_a_verdict(response.content):
+                    print(f"{risk_agent}: no later reply arrived, using its last message as the verdict")
+                else:
+                    print(f"{risk_agent} produced no response")
+                    continue
+
+            latest_responses[risk_agent] = response
+            print(f"{risk_agent} responded with {len(response.content or '')} chars")
+
+            await self._store_agent_output(
+                session_id=session_id,
+                agent_name=risk_agent,
+                agent_output=response.content,
+                action="Complete Analysis"
+            )
+
+    def _risk_message_filter(self, risk_agent, session_id, latest_responses):
+        """Builds the hook that skips a risk agent's interim replies.
+
+        A risk agent often says "searching now, will provide the analysis"
+        before its real verdict. Accepting that as the answer would hand the
+        finding extractor a message with no risk judgment in it.
+        """
+        interim_markers = (
+            "will provide", "analyzing", "working on",
+            "processing", "searching", "retrieving"
+        )
+        # A thin first reply is skipped once, in case it is an acknowledgement.
+        # It is only skipped once so a genuinely short verdict still lands
+        # rather than being waited out until the turn times out.
+        state = {"thin_replies_skipped": 0}
+
+        async def on_message(response):
+            content = response.content or ""
+            lowered = content.lower()
+
+            is_interim = len(content) < 500 and any(m in lowered for m in interim_markers)
+            is_thin = len(content) <= 300 and state["thin_replies_skipped"] < 1
+
+            if is_interim or is_thin:
+                if is_thin and not is_interim:
+                    state["thin_replies_skipped"] += 1
+                print(f"{risk_agent} sent an interim message, still waiting for the verdict")
+                latest_responses[f"{risk_agent}_interim"] = response
+                await self._store_agent_output(
+                    session_id=session_id,
+                    agent_name=f"{risk_agent}_interim",
+                    agent_output=content,
+                    action="Interim Response"
+                )
+                return False
+
+            return True
+
+        return on_message
+
+    @staticmethod
+    def _looks_like_a_verdict(content):
+        """True when text likely carries a risk verdict rather than a bare ack.
+
+        A structured finding_json block is always trusted. Failing that, a
+        reasonably long response is likely a real analysis the heuristic
+        fallback in finding_extractor can still parse - the interim filter
+        already keeps out short "still working" replies, so length alone is
+        a decent signal once nothing shorter got through.
+        """
+        content = content or ""
+        if "```finding_json" in content.lower():
+            return True
+        return len(content) >= 500
+
+    async def _capture_political_risk_extras(self, risk_content, thread_id, session_id):
+        """Stores the political agent's JSON payload and any citations."""
+        if self.political_risk_json_plugin:
+            try:
+                result = self.political_risk_json_plugin.store_political_json_output_agent_event(
+                    risk_content,
+                    POLITICAL_RISK_AGENT,
+                    self.chat_sessions[session_id]["conversation_id"],
+                    session_id
+                )
+                print(f"Stored political risk JSON using plugin: {result}")
+            except Exception as e:
+                print(f"Error storing political risk JSON data: {e}")
+                traceback.print_exc()
+        else:
+            print("Political risk JSON plugin not found")
+
+        if not thread_id:
+            return
+
         try:
-            risk_results = await asyncio.gather(*risk_tasks, return_exceptions=True)
-            
-            # Process results
-            for i, result in enumerate(risk_results):
-                if isinstance(result, Exception):
-                    print(f"Error executing {risk_agents[i]}: {result}")
-                elif result:
-                    latest_responses[risk_agents[i]] = result
-        finally:
-            # Clean up task references
-            if session_id in self._session_tasks:
-                for task in risk_tasks:
-                    if task in self._session_tasks[session_id]:
-                        self._session_tasks[session_id].remove(task)
+            # Citations land on the thread a moment after the reply.
+            await asyncio.sleep(1)
+            citations = await self._get_citations_from_thread(thread_id)
+            if citations:
+                print(f"Found {len(citations)} citations in political risk response")
+                if session_id in self.chat_sessions:
+                    self.chat_sessions[session_id]['political_risk_citations'] = citations
+                    print(f"Stored {len(citations)} citations in session {session_id}")
+        except Exception as e:
+            print(f"Error getting citations: {e}")
+            traceback.print_exc()
     
     async def _get_comprehensive_reporting_response(self, chat, latest_responses, session_id, cancellation_token, session, conversation_id, original_message):
         """Get reporting agent response for comprehensive risk analysis.
@@ -2602,82 +3221,35 @@ class ChatbotManager:
             conversation_id: The conversation ID
             original_message: The original user message
         """
-        # Reset chat state if needed
-        if hasattr(chat, '_current_chat_complete') and chat._current_chat_complete:
-            print("Reset chat complete state before reporting agent")
-            chat._current_chat_complete = False
-        
-        # Reset chat activity
-        await self.reset_chat_activity(chat)
-        
-        # Reporting agent timeout
-        reporting_timeout = 420  # seconds
-        
+        print("--- REPORTING_AGENT turn starting ---")
+        response = await self._invoke_agent_turn(
+            chat,
+            REPORTING_AGENT,
+            timeout=420,
+            cancellation_token=cancellation_token
+        )
+
+        if response:
+            latest_responses[REPORTING_AGENT] = response
+            print(f"{REPORTING_AGENT} responded with {len(response.content or '')} chars")
+            return
+
+        # The group chat produced nothing, so fall back to invoking the
+        # reporting agent directly with the verdicts already collected.
+        print("Reporting agent produced no response, trying direct invocation")
         try:
-            # Create a task to get reporting agent response with timeout
-            async def get_response():
-                async for response in chat.invoke():
-                    # Check for cancellation
-                    if cancellation_token and cancellation_token.done():
-                        print("Reporting agent processing cancelled via token")
-                        return
-                    
-                    if response and hasattr(response, 'name') and response.name == REPORTING_AGENT:
-                        latest_responses[REPORTING_AGENT] = response
-                        return
-            
-            # Add retry logic for reporting agent
-            retry_count = 0
-            max_retries = 2
-            
-            while retry_count <= max_retries:
-                try:
-                    # Create a task for the operation
-                    reporting_task = asyncio.create_task(get_response())
-                    
-                    # Track the task
-                    if session_id in self._session_tasks:
-                        self._session_tasks[session_id].append(reporting_task)
-                    
-                    # Wait for reporting agent response with timeout
-                    await asyncio.wait_for(reporting_task, timeout=reporting_timeout)
-                    break  # Success, exit the retry loop
-                except asyncio.TimeoutError:
-                    retry_count += 1
-                    if retry_count <= max_retries:
-                        print(f"Reporting agent timeout, retry {retry_count}/{max_retries}")
-                        await asyncio.sleep(1)  # Brief pause before retry
-                    else:
-                        print(f"Reporting agent timed out after {reporting_timeout} seconds and {max_retries} retries")
-                except Exception as e:
-                    if "Chat is already complete" in str(e):
-                        # Try direct invocation as fallback
-                        recovery_successful = await self.generate_report_directly(
-                            session,
-                            POLITICAL_RISK_AGENT,  # Use the first risk agent for recovery
-                            latest_responses,
-                            conversation_id,
-                            session_id,
-                            original_message
-                        )
-                        if recovery_successful:
-                            print("Successfully recovered comprehensive analysis via direct invocation")
-                            break
-                    
-                    retry_count += 1
-                    if retry_count <= max_retries:
-                        print(f"Reporting agent error, retry {retry_count}/{max_retries}: {e}")
-                        await asyncio.sleep(1)
-                    else:
-                        print(f"Reporting agent failed after {max_retries} retries: {e}")
-                finally:
-                    # Clean up the task reference
-                    if session_id in self._session_tasks and reporting_task in self._session_tasks[session_id]:
-                        self._session_tasks[session_id].remove(reporting_task)
-            
+            recovered = await self.generate_report_directly(
+                session,
+                POLITICAL_RISK_AGENT,
+                latest_responses,
+                conversation_id,
+                session_id,
+                original_message
+            )
+            if recovered:
+                print("Recovered the comprehensive report via direct invocation")
         except Exception as e:
-            print(f"Error getting reporting agent response: {e}")
-            import traceback
+            print(f"Error generating report directly: {e}")
             traceback.print_exc()
     
     def _format_comprehensive_risk_response(self, latest_responses):
@@ -2793,7 +3365,7 @@ class ChatbotManager:
         latest_responses = {}
         
         # Add the user message to the chat
-        await chat.add_chat_message(user_message)
+        await self._add_chat_message_safe(chat, user_message)
         
         try:
             # Process the chat with timeout
@@ -2861,10 +3433,10 @@ class ChatbotManager:
                     report = self._generate_report_from_scheduler(scheduler_content)
                     
                     # Create a response for the reporting agent
-                    latest_responses[REPORTING_AGENT] = ChatMessageContent(
+                    latest_responses[REPORTING_AGENT] = self._make_message(
+                        report,
                         role=AuthorRole.ASSISTANT,
-                        name=REPORTING_AGENT,
-                        content=report
+                        name=REPORTING_AGENT
                     )
                     
                     # Log this action
@@ -2884,10 +3456,10 @@ class ChatbotManager:
                 # If scheduler has JSON data, use that to create a report
                 elif "```json" in scheduler_content:
                     report = self._generate_report_from_json(scheduler_content)
-                    latest_responses[REPORTING_AGENT] = ChatMessageContent(
+                    latest_responses[REPORTING_AGENT] = self._make_message(
+                        report,
                         role=AuthorRole.ASSISTANT,
-                        name=REPORTING_AGENT,
-                        content=report
+                        name=REPORTING_AGENT
                     )
                 
                 # Otherwise, create a simple report
@@ -2900,10 +3472,10 @@ class ChatbotManager:
                     report += "## Next Steps\n\n"
                     report += "Please try again or contact the project management team for support with the schedule analysis."
                     
-                    latest_responses[REPORTING_AGENT] = ChatMessageContent(
+                    latest_responses[REPORTING_AGENT] = self._make_message(
+                        report,
                         role=AuthorRole.ASSISTANT,
-                        name=REPORTING_AGENT,
-                        content=report
+                        name=REPORTING_AGENT
                     )
 
             except Exception as e:
@@ -3609,9 +4181,15 @@ class ChatbotManager:
             session_id: The session ID
         """
         async with self._session_lock:
-            if session_id in self.chat_sessions:
-                del self.chat_sessions[session_id]
-            
+            session = self.chat_sessions.pop(session_id, None)
+
+            # The chat turn locks are keyed by chat identity, so they go when
+            # the chats they guard do.
+            for key in ("chat", "parallel_chat"):
+                chat = (session or {}).get(key)
+                if chat is not None:
+                    self._chat_locks.pop(id(chat), None)
+
             # Also clean up the processing lock if it exists
             if session_id in self._processing_locks:
                 del self._processing_locks[session_id]

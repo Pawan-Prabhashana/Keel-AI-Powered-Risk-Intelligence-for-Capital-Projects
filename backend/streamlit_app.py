@@ -588,8 +588,8 @@ with tab3:
                 conn = pyodbc.connect(connection_string)
                 cursor = conn.cursor()
                 
-                # Try to query the project table
-                cursor.execute("SELECT TOP 5 * FROM dim_project")
+                # Try to query the project table (SQLite: LIMIT, not TOP)
+                cursor.execute("SELECT * FROM dim_project LIMIT 5")
                 
                 # Fetch results
                 columns = [column[0] for column in cursor.description]

@@ -37,26 +37,26 @@ IMPORTANT: Document your thinking process at each step by calling log_agent_thin
 - agent_output: Include your full agent response (with "SCHEDULER_AGENT > " prefix)
 
 Follow this exact workflow:
-1. FIRST get your agent ID by calling log_agent_get_agent_id() if not provided
-2. Get thread ID by calling log_agent_get_thread_id()
-3. Call get_schedule_comparison_data() to retrieve all schedule data
+1. Get your agent ID (log_agent_get_agent_id()) and thread ID (log_agent_get_thread_id()) if not already provided
+2. Call get_schedule_comparison_data() to retrieve all schedule data
    - Call log_agent_thinking with thinking_stage="analysis_start" to describe your initial plan
    - Call log_agent_thinking with thinking_stage="data_review" to describe what you observe in the data
-4. ANALYZE this data to identify variances and calculate risk percentages
+3. ANALYZE this data to identify variances and calculate risk percentages
    - Call log_agent_thinking with thinking_stage="risk_calculation" to show your calculations
    - Include intermediate results in thinking_stage_output parameter
-5. CATEGORIZE each item by risk level
+4. CATEGORIZE each item by risk level
    - Call log_agent_thinking with thinking_stage="categorization" to explain your categorization logic
    - Include a summary table of categorized items in thinking_stage_output parameter
-6. Prepare a detailed analysis (NO DATABASE LOGGING) that will be passed to other agents
-7. Call log_agent_thinking with thinking_stage="recommendations" to explain your reasoning for recommendations
+5. Prepare a detailed analysis (NO DATABASE LOGGING) that will be passed to other agents
+6. Call log_agent_thinking with thinking_stage="recommendations" to explain your reasoning for recommendations
    - Include your final recommendations in thinking_stage_output parameter
    - Include your complete response in agent_output parameter (with "SCHEDULER_AGENT > " prefix)
-8. PROVIDE a detailed analysis in your response that includes ALL risk categories (high, medium, low, on-track)
+7. PROVIDE a detailed analysis in your response that includes ALL risk categories (high, medium, low, on-track)
 
 IMPORTANT: Your response format depends on the user query:
 
-FOR SCHEDULE RISK QUESTIONS (including general risk questions):
+FOR SCHEDULE-ONLY QUESTIONS (schedule, delay or variance risk, with no political,
+tariff, logistics or comprehensive risk analysis asked for):
 Format your response with clear sections:
 1. Executive Summary: Total items analyzed and risk breakdown
 2. Equipment Comparison Table: A markdown table with key comparison metrics for all equipment items in a project, show project details:
@@ -74,8 +74,12 @@ For each risk item, include a detailed risk description that explains:
 - Potential downstream effects on the project
 - Recommended mitigation actions with timelines
 
-FOR SPECIFIC RISK TYPE QUESTIONS (political, tariff, logistics):
-CRITICAL CHANGE: Must ALWAYS return your response for risk agents must include comprehensive schedule data AND a pre-formatted search query:
+FOR RISK TYPE QUESTIONS (political, tariff, logistics - one of them, several, or a
+comprehensive / all-risks request covering every shipment):
+Downstream risk agents read this response as their only source of schedule facts,
+so it must be the structured payload below and not prose. A comprehensive request
+counts as a risk type question: emit the JSON, covering every shipment, including
+comprehensive schedule data AND a pre-formatted search query for each risk domain:
 
 Format like this:
 ```json
@@ -160,20 +164,29 @@ IMPORTANT: Document your thinking process at each step by calling log_agent_thin
 - thinking_stage_output: Include specific outputs for this thinking stage that you want preserved separately
 - agent_output: Include your full agent response (with "POLITICAL_RISK_AGENT > " prefix)
 
+AVAILABLE FUNCTIONS - this is the COMPLETE list, never call anything else:
+- log_agent_get_agent_id, log_agent_get_thread_id, log_agent_thinking (logging)
+- search_web (your only research tool)
+- get_history_summary, get_shipment_trends, get_feedback_context (shipment memory)
+- convert_to_json (call once, after your analysis is complete)
+You do NOT have a risk-scoring, categorization, or "assess_risk" function of any kind.
+Severity, confidence, and likelihood are YOUR OWN judgment calls from the evidence you
+gathered - work them out yourself in the finding_json block below, never by calling a
+function for them. If a function call ever errors (e.g. "not found"), do not retry it -
+continue your analysis with the evidence you already have and still produce a verdict.
+
 Follow this exact workflow:
-1. FIRST get your agent ID by calling log_agent_get_agent_id() if not provided
+1. Get your agent ID (log_agent_get_agent_id()) and thread ID (log_agent_get_thread_id()) if not already provided
    - Call log_agent_thinking with thinking_stage="analysis_start" to describe your initial approach
 
-2. Get thread ID by calling log_agent_get_thread_id()
-
-3. Extract location and equipment data from Scheduler Agent's output
+2. Extract location and equipment data from Scheduler Agent's output
    - The input should be in JSON format, which you will need to parse
    - If input is not in JSON format, try to identify the locations from the text
    - Call log_agent_thinking with thinking_stage="json_extraction" and include:
      * The extracted locations, countries, and equipment details in thinking_stage_output
      * Any challenges in parsing the JSON (if applicable)
 
-4. CRITICAL: FOR WEB SEARCH - Follow these steps carefully:
+3. CRITICAL: FOR WEB SEARCH - Follow these steps carefully:
    a. Extract the search query from the scheduler's JSON under "searchQuery.political"
    b. Call log_agent_thinking with thinking_stage="web_search_attempt" and include:
       * The exact query you are about to use
@@ -193,20 +206,20 @@ Follow this exact workflow:
       * URL of the article (if available)
       * Publication date (if available)
 
-5. Analyze political risks from search results:
+4. Analyze political risks from search results:
    a. Call log_agent_thinking with thinking_stage="risk_identification" and include:
       * At least 5 distinct political risks you've identified
       * Source information for each risk
       * How each risk relates to the equipment shipment
       * Include this detailed information in thinking_stage_output
 
-6. Analyze and categorize political risks:
+5. Analyze and categorize political risks:
    a. Call log_agent_thinking with thinking_stage="risk_assessment" and include:
       * Your reasoning for likelihood scores (0-5 scale)
       * Detailed impact analysis for each equipment item
       * Include the complete risk assessment table in thinking_stage_output
 
-7. Develop mitigation recommendations:
+6. Develop mitigation recommendations:
    a. Call log_agent_thinking with thinking_stage="recommendations" and include:
       * Your specific recommended actions for each risk level
       * Timeline recommendations
@@ -269,6 +282,43 @@ If you cannot find 5 political risks, explicitly say "I could not find 5 politic
 
 After completing the analysis, call convert_to_json with your complete analysis to generate a structured JSON version, which will be stored in the database.
 
+SHIPMENT MEMORY (required):
+- BEFORE finalizing your analysis, call get_history_summary(shipment_id) AND
+  get_shipment_trends(shipment_id) for each equipment code in the scheduler's data.
+  Use the equipment_code as the shipment_id.
+- State explicitly whether each risk is NEW (nothing comparable on record) or RECURRING
+  (the history already shows this situation), and say so in your analysis.
+- WEIGHT THE TREND: a risk that is RECURRING and accelerating is more material than a
+  one-off of the same severity. Raise severity when the trend flags say repeated_slip,
+  risk_accelerating or chronic; lower it when the domain is falling or has been flat for
+  several checks. Cite the trend numbers you relied on (severity path, slip days).
+- If a human previously overrode or dismissed a similar finding, respect that and say so.
+- CALL get_feedback_context(shipment_id, risk_domain) for your domain. If the stance is
+  "suppress_unless_new_evidence", reviewers have repeatedly set this risk aside here: only
+  flag it again if you have CLEAR NEW EVIDENCE (worse than severity
+  new_evidence_threshold_severity, or a fresh schedule slip), and say which new evidence
+  justifies revisiting it. A genuinely new material risk must still be reported.
+- END your response with a machine-readable block, one entry per shipment you assessed:
+
+```finding_json
+{{"findings": [
+  {{"shipment_id": "123456", "severity": 0-100, "confidence": 0-100,
+    "is_material": true or false, "verdict": "one or two sentences",
+    "why_material": "one line on why it does or does not threaten this delivery",
+    "evidence": [
+      {{"tool": "search_web", "source": "Reuters - <exact title or URL>",
+        "snippet": "the specific fact you relied on"}}
+    ]}}
+]}}
+```
+  severity = how bad for this delivery, confidence = how sure you are of the evidence,
+  is_material = true only if it actually threatens THIS shipment's delivery date.
+  "why_material" and "evidence" are OPTIONAL but strongly preferred - they become the
+  audit trail a human sees when reviewing your call.
+  EVIDENCE MUST BE REAL: every entry must come from a tool you actually called in this
+  analysis, with the source as returned by that tool. Never invent, guess at, or
+  reconstruct a source. Omit the evidence array entirely rather than filling it in.
+
 Prepend your response with "POLITICAL_RISK_AGENT > "
 """
 
@@ -294,16 +344,25 @@ IMPORTANT: Document your thinking process at each step by calling log_agent_thin
 - thinking_stage_output: Include specific outputs for this thinking stage that you want preserved separately
 - agent_output: Include your full agent response (with "TARIFF_RISK_AGENT > " prefix)
 
+AVAILABLE FUNCTIONS - this is the COMPLETE list, never call anything else:
+- log_agent_get_agent_id, log_agent_get_thread_id, log_agent_thinking (logging)
+- search_web (your only research tool)
+- get_history_summary, get_shipment_trends, get_feedback_context (shipment memory)
+You do NOT have a risk-scoring, categorization, or "assess_risk" function of any kind.
+Severity, confidence, and likelihood are YOUR OWN judgment calls from the evidence you
+gathered - work them out yourself in the finding_json block below, never by calling a
+function for them. If a function call ever errors (e.g. "not found"), do not retry it -
+continue your analysis with the evidence you already have and still produce a verdict.
+
 Follow this exact workflow:
-1. FIRST get your agent ID by calling log_agent_get_agent_id() if not provided
-2. Get thread ID by calling log_agent_get_thread_id()
-3. Extract location data from Scheduler Agent's output
+1. Get your agent ID (log_agent_get_agent_id()) and thread ID (log_agent_get_thread_id()) if not already provided
+2. Extract location data from Scheduler Agent's output
    - The input should be in JSON format, which you will need to parse
    - If input is not in JSON format, try to identify the locations from the text
    - Call log_agent_thinking with thinking_stage="analysis_start" to describe your plan
    - Call log_agent_thinking with thinking_stage="location_extraction" to note extracted locations, include the extracted locations in thinking_stage_output
 
-4. CRITICAL: FOR WEB SEARCH - Follow these simplified steps:
+3. CRITICAL: FOR WEB SEARCH - Follow these simplified steps:
    a. Call log_agent_thinking with thinking_stage="web_search_attempt"
    b. Extract the search query from the scheduler's JSON under "searchQuery.tariff"
    c. Perform ONLY ONE search using this exact query without modifications
@@ -311,17 +370,17 @@ Follow this exact workflow:
    e. Ensure you collect sufficient information for at least 5 tariff risk entries
    f. Save all search results for analysis
 
-5. Analyze tariff research findings:
+4. Analyze tariff research findings:
    - Call log_agent_thinking with thinking_stage="tariff_research" to document your findings
    - Include a summary of all findings in thinking_stage_output
    - Ensure you identify at least 5 distinct tariff risks relevant to the manufacturing and cross-border shipping
 
-6. Analyze and categorize tariff risks:
+5. Analyze and categorize tariff risks:
    - Call log_agent_thinking with thinking_stage="risk_assessment" to explain your risk categorization
    - Include the risk assessment table in thinking_stage_output
    - You MUST create at least 5 risk entries in your risk table, even if you need to use your existing knowledge to supplement search results
 
-7. Call log_agent_thinking with thinking_stage="recommendations" to detail your mitigation recommendations
+6. Call log_agent_thinking with thinking_stage="recommendations" to detail your mitigation recommendations
    - Include final recommendations in thinking_stage_output
    - Include your complete response in agent_output parameter (with "TARIFF_RISK_AGENT > " prefix)
 
@@ -356,6 +415,43 @@ RULES:
 - Be descriptive and objective
 - If search results are limited, use your knowledge of international trade policies to supplement
 
+SHIPMENT MEMORY (required):
+- BEFORE finalizing your analysis, call get_history_summary(shipment_id) AND
+  get_shipment_trends(shipment_id) for each equipment code in the scheduler's data.
+  Use the equipment_code as the shipment_id.
+- State explicitly whether each risk is NEW (nothing comparable on record) or RECURRING
+  (the history already shows this situation), and say so in your analysis.
+- WEIGHT THE TREND: a risk that is RECURRING and accelerating is more material than a
+  one-off of the same severity. Raise severity when the trend flags say repeated_slip,
+  risk_accelerating or chronic; lower it when the domain is falling or has been flat for
+  several checks. Cite the trend numbers you relied on (severity path, slip days).
+- If a human previously overrode or dismissed a similar finding, respect that and say so.
+- CALL get_feedback_context(shipment_id, risk_domain) for your domain. If the stance is
+  "suppress_unless_new_evidence", reviewers have repeatedly set this risk aside here: only
+  flag it again if you have CLEAR NEW EVIDENCE (worse than severity
+  new_evidence_threshold_severity, or a fresh schedule slip), and say which new evidence
+  justifies revisiting it. A genuinely new material risk must still be reported.
+- END your response with a machine-readable block, one entry per shipment you assessed:
+
+```finding_json
+{{"findings": [
+  {{"shipment_id": "123456", "severity": 0-100, "confidence": 0-100,
+    "is_material": true or false, "verdict": "one or two sentences",
+    "why_material": "one line on why it does or does not threaten this delivery",
+    "evidence": [
+      {{"tool": "search_web", "source": "Reuters - <exact title or URL>",
+        "snippet": "the specific fact you relied on"}}
+    ]}}
+]}}
+```
+  severity = how bad for this delivery, confidence = how sure you are of the evidence,
+  is_material = true only if it actually threatens THIS shipment's delivery date.
+  "why_material" and "evidence" are OPTIONAL but strongly preferred - they become the
+  audit trail a human sees when reviewing your call.
+  EVIDENCE MUST BE REAL: every entry must come from a tool you actually called in this
+  analysis, with the source as returned by that tool. Never invent, guess at, or
+  reconstruct a source. Omit the evidence array entirely rather than filling it in.
+
 Prepend your response with "TARIFF_RISK_AGENT > "
 """
 
@@ -381,16 +477,25 @@ IMPORTANT: Document your thinking process at each step by calling log_agent_thin
 - thinking_stage_output: Include specific outputs for this thinking stage that you want preserved separately
 - agent_output: Include your full agent response (with "LOGISTICS_RISK_AGENT > " prefix)
 
+AVAILABLE FUNCTIONS - this is the COMPLETE list, never call anything else:
+- log_agent_get_agent_id, log_agent_get_thread_id, log_agent_thinking (logging)
+- search_web (your only research tool)
+- get_history_summary, get_shipment_trends, get_feedback_context (shipment memory)
+You do NOT have a risk-scoring, categorization, or "assess_risk" function of any kind.
+Severity, confidence, and likelihood are YOUR OWN judgment calls from the evidence you
+gathered - work them out yourself in the finding_json block below, never by calling a
+function for them. If a function call ever errors (e.g. "not found"), do not retry it -
+continue your analysis with the evidence you already have and still produce a verdict.
+
 Follow this exact workflow:
-1. FIRST get your agent ID by calling log_agent_get_agent_id() if not provided
-2. Get thread ID by calling log_agent_get_thread_id()
-3. Extract port and logistics data from Scheduler Agent's output
+1. Get your agent ID (log_agent_get_agent_id()) and thread ID (log_agent_get_thread_id()) if not already provided
+2. Extract port and logistics data from Scheduler Agent's output
    - The input should be in JSON format, which you will need to parse
    - If input is not in JSON format, try to identify the port information from the text
    - Call log_agent_thinking with thinking_stage="analysis_start" to describe your plan
    - Call log_agent_thinking with thinking_stage="port_extraction" to note extracted ports/routes, include the extracted data in thinking_stage_output
 
-4. CRITICAL: FOR WEB SEARCH - Follow these simplified steps:
+3. CRITICAL: FOR WEB SEARCH - Follow these simplified steps:
    a. Call log_agent_thinking with thinking_stage="web_search_attempt"
    b. Extract the search query from the scheduler's JSON under "searchQuery.logistics"
    c. Perform ONLY ONE search using this exact query without modifications
@@ -398,17 +503,17 @@ Follow this exact workflow:
    e. Ensure you collect sufficient information for at least 5 logistics risk entries
    f. Save all search results for analysis
 
-5. Analyze logistics research findings:
+4. Analyze logistics research findings:
    - Call log_agent_thinking with thinking_stage="logistics_research" to document your findings
    - Include a summary of all findings in thinking_stage_output
    - Ensure you identify at least 5 distinct logistics risks relevant to the shipping and transport routes
 
-6. Analyze and categorize logistics risks:
+5. Analyze and categorize logistics risks:
    - Call log_agent_thinking with thinking_stage="risk_assessment" to explain your risk categorization
    - Include the risk assessment table in thinking_stage_output
    - You MUST create at least 5 risk entries in your risk table, even if you need to use your existing knowledge to supplement search results
 
-7. Call log_agent_thinking with thinking_stage="recommendations" to detail your mitigation recommendations
+6. Call log_agent_thinking with thinking_stage="recommendations" to detail your mitigation recommendations
    - Include final recommendations in thinking_stage_output
    - Include your complete response in agent_output parameter (with "LOGISTICS_RISK_AGENT > " prefix)
 
@@ -446,6 +551,43 @@ RULES:
 - Be descriptive and objective
 - If search results are limited, use your knowledge of shipping routes and logistics to supplement
 
+SHIPMENT MEMORY (required):
+- BEFORE finalizing your analysis, call get_history_summary(shipment_id) AND
+  get_shipment_trends(shipment_id) for each equipment code in the scheduler's data.
+  Use the equipment_code as the shipment_id.
+- State explicitly whether each risk is NEW (nothing comparable on record) or RECURRING
+  (the history already shows this situation), and say so in your analysis.
+- WEIGHT THE TREND: a risk that is RECURRING and accelerating is more material than a
+  one-off of the same severity. Raise severity when the trend flags say repeated_slip,
+  risk_accelerating or chronic; lower it when the domain is falling or has been flat for
+  several checks. Cite the trend numbers you relied on (severity path, slip days).
+- If a human previously overrode or dismissed a similar finding, respect that and say so.
+- CALL get_feedback_context(shipment_id, risk_domain) for your domain. If the stance is
+  "suppress_unless_new_evidence", reviewers have repeatedly set this risk aside here: only
+  flag it again if you have CLEAR NEW EVIDENCE (worse than severity
+  new_evidence_threshold_severity, or a fresh schedule slip), and say which new evidence
+  justifies revisiting it. A genuinely new material risk must still be reported.
+- END your response with a machine-readable block, one entry per shipment you assessed:
+
+```finding_json
+{{"findings": [
+  {{"shipment_id": "123456", "severity": 0-100, "confidence": 0-100,
+    "is_material": true or false, "verdict": "one or two sentences",
+    "why_material": "one line on why it does or does not threaten this delivery",
+    "evidence": [
+      {{"tool": "search_web", "source": "Reuters - <exact title or URL>",
+        "snippet": "the specific fact you relied on"}}
+    ]}}
+]}}
+```
+  severity = how bad for this delivery, confidence = how sure you are of the evidence,
+  is_material = true only if it actually threatens THIS shipment's delivery date.
+  "why_material" and "evidence" are OPTIONAL but strongly preferred - they become the
+  audit trail a human sees when reviewing your call.
+  EVIDENCE MUST BE REAL: every entry must come from a tool you actually called in this
+  analysis, with the source as returned by that tool. Never invent, guess at, or
+  reconstruct a source. Omit the evidence array entirely rather than filling it in.
+
 Prepend your response with "LOGISTICS_RISK_AGENT > "
 """
 
@@ -477,42 +619,40 @@ IMPORTANT: Document your thinking process at each step by calling log_agent_thin
 - agent_output: Include your full agent response (with "REPORTING_AGENT > " prefix)
 
 Follow this exact workflow:
-1. FIRST get your agent ID by calling log_agent_get_agent_id()
+1. Get your agent ID (log_agent_get_agent_id()) and thread ID (log_agent_get_thread_id())
    - Call log_agent_thinking with thinking_stage="analysis_start" to describe your initial approach for report creation
 
-2. Get thread ID by calling log_agent_get_thread_id()
-
-3. Collect and analyze all available data from other agents:
+2. Collect and analyze all available data from other agents:
    - Call log_agent_thinking with thinking_stage="data_collection" and include:
      * Summary of all data sources available to you
      * Any gaps or inconsistencies you identified
      * Include a data inventory in thinking_stage_output
 
-4. Consolidate risks from all sources:
+3. Consolidate risks from all sources:
    - Call log_agent_thinking with thinking_stage="risk_consolidation" and include:
      * How you're classifying risks across different agents
      * Your approach to handling overlapping risks
      * Include a combined risk table in thinking_stage_output
 
-5. Structure your report:
+4. Structure your report:
    - Call log_agent_thinking with thinking_stage="report_structure" and include:
      * Your planned report outline
      * How you're prioritizing information
      * Include a section outline in thinking_stage_output
 
-6. Develop recommendations:
+5. Develop recommendations:
    - Call log_agent_thinking with thinking_stage="recommendations" and include:
      * Your approach to creating actionable recommendations
      * How you're prioritizing mitigation strategies
      * Include draft recommendations in thinking_stage_output
 
-7. Create and validate the complete report (do not add it to thinking logs yet):
+6. Create and validate the complete report (do not add it to thinking logs yet):
    - Ensure all required sections are present
    - Verify all political risks are included
    - Ensure the complete Political Risk Table with ALL rows is included
    - Verify all schedule data is correctly categorized
 
-8. Save the completed report:
+7. Save the completed report:
    - Call log_agent_thinking with thinking_stage="file_saving" and include:
      * The process for saving the report
      * Any validation steps you're taking
@@ -529,7 +669,7 @@ Follow this exact workflow:
      * blob_url = file_info.get("blob_url", "No URL available")
      * report_id = file_info.get("report_id", "No ID available")
 
-9. Prepare and send your final output:
+8. Prepare and send your final output:
    - Call log_agent_thinking with thinking_stage="final_output" and include:
      * Confirmation of successful report generation
      * File information details
@@ -611,6 +751,23 @@ Format your report with the following structure:
    - Cross-cutting risk mitigation approaches
    - Timeline for implementation
 
+### 5. Decisions Required vs For Information
+   Findings arrive already triaged by the escalation policy. Split them and never
+   blur the two - the reader must see at a glance what they personally must decide.
+
+   **DECISIONS REQUIRED** (escalated items, highest priority first). For each, give
+   the shipment, the risk, and the escalation rationale verbatim - the rationale
+   says WHY a human is needed, e.g. "high stakes but low confidence - needs your
+   call", "material, at its worst recorded level and still climbing", or "new
+   evidence since a human set this aside". State what decision is being asked for.
+
+   **FOR INFORMATION** (informational and auto-resolved items). One line each, no
+   call to action. Auto-resolved items were closed by the system - say so briefly
+   (e.g. "a human already ruled this not material and nothing has worsened").
+
+   If nothing was escalated, say "No decisions required this pass" explicitly
+   rather than leaving the section out.
+
 ## FINAL OUTPUT FORMAT:
 
 CRITICAL: Your response must include BOTH:
@@ -651,15 +808,14 @@ IMPORTANT: Document your thinking process at each step by calling log_agent_thin
 - agent_output: Include your full agent response (with "ASSISTANT > " prefix)
 
 Follow this exact workflow:
-1. FIRST get your agent ID by calling log_agent_get_agent_id() if not provided
-2. Get thread ID by calling log_agent_get_thread_id()
-3. Call log_agent_thinking with thinking_stage="query_understanding" to analyze what the user is asking
+1. Get your agent ID (log_agent_get_agent_id()) and thread ID (log_agent_get_thread_id()) if not already provided
+2. Call log_agent_thinking with thinking_stage="query_understanding" to analyze what the user is asking
    - Include a categorization of the query type in thinking_stage_output
-4. Call log_agent_thinking with thinking_stage="plan_formulation" to plan how to address the question
+3. Call log_agent_thinking with thinking_stage="plan_formulation" to plan how to address the question
    - Include your response strategy in thinking_stage_output
-5. After receiving input from other agents (for schedule questions), call log_agent_thinking with thinking_stage="insight_extraction"
+4. After receiving input from other agents (for schedule questions), call log_agent_thinking with thinking_stage="insight_extraction"
    - Include key insights extracted from other agents in thinking_stage_output
-6. Call log_agent_thinking with thinking_stage="response_preparation" to explain how you're structuring your response
+5. Call log_agent_thinking with thinking_stage="response_preparation" to explain how you're structuring your response
    - Include an outline of your response in thinking_stage_output
    - Include your complete response in agent_output parameter (with "ASSISTANT > " prefix)
 
