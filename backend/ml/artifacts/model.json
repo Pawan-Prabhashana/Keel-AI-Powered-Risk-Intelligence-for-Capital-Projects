@@ -1,0 +1,100 @@
+{
+  "sigma": 0.9231341741196191,
+  "conformal_margin_days": 0.0,
+  "feature_ranges": {
+    "supplier_late_rate": [
+      0.0001441586898858263,
+      0.4330700782515089
+    ],
+    "supplier_mean_delay": [
+      -36.531535158346756,
+      10.538870756710903
+    ],
+    "supplier_volume": [
+      0.0,
+      6.320246241904379
+    ],
+    "destination_late_rate": [
+      0.0007339905353405836,
+      0.39524823875762416
+    ],
+    "destination_mean_delay": [
+      -35.816898207212866,
+      13.759168925022584
+    ],
+    "lane_late_rate": [
+      0.0008816398501212255,
+      0.4789203707372917
+    ],
+    "lane_mean_delay": [
+      -36.531535158346756,
+      13.771689240030097
+    ],
+    "lane_volume": [
+      0.0,
+      5.062595033026967
+    ],
+    "mode_late_rate": [
+      0.0005059155086779396,
+      0.44784917023772786
+    ],
+    "network_late_rate": [
+      0.004172461752433936,
+      0.26379542395693134
+    ],
+    "lead_time_days": [
+      0.0,
+      397.84000000000015
+    ],
+    "log_value": [
+      3.4965075614664802,
+      14.68862443987947
+    ],
+    "log_weight": [
+      1.3862943611198906,
+      10.417803001410798
+    ],
+    "lines": [
+      1.0,
+      8.0
+    ],
+    "via_hub": [
+      0.0,
+      1.0
+    ]
+  },
+  "features": [
+    "supplier_late_rate",
+    "supplier_mean_delay",
+    "supplier_volume",
+    "destination_late_rate",
+    "destination_mean_delay",
+    "lane_late_rate",
+    "lane_mean_delay",
+    "lane_volume",
+    "mode_late_rate",
+    "network_late_rate",
+    "lead_time_days",
+    "log_value",
+    "log_weight",
+    "lines",
+    "via_hub",
+    "mode"
+  ],
+  "modes": [
+    "air",
+    "air_charter",
+    "ocean",
+    "road",
+    "unknown"
+  ],
+  "meta": {
+    "dataset": "USAID SCMS Delivery History (public domain)",
+    "shipments": 7030,
+    "suppliers": 73,
+    "countries": 43,
+    "period": "2006-05 to 2015-12",
+    "late_rate": 0.1138,
+    "horizon_days": 30
+  }
+}
