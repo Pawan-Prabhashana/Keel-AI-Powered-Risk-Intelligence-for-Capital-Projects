@@ -12,5 +12,15 @@ node_modules/
 .env
 *.log
 
+# Local database (rebuilt with `python setup_database.py`)
+keel.db
+*.db.bak
+
 # OS
 .DS_Store
+
+# Local tooling and generated output
+.claude/
+backend/reports/
+backend/test_scripts/
+.pytest_cache/
