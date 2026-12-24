@@ -121,12 +121,24 @@ def test_only_one_pass_at_a_time(demo_copy):
     MonitorService(demo_copy).run()
 
 
-def test_a_failed_pass_is_marked_and_frees_the_slot(demo_copy):
+def test_a_pass_survives_the_web_agents_failing(demo_copy):
     def broken(_):
         raise ValueError("search is down")
 
     monitor = MonitorService(demo_copy, panel=broken)
-    with pytest.raises(ValueError):
+    run = monitor.memory.get_run(monitor.run())
+    assert run["status"] == "complete" and run["shipments_checked"] == len(SHIPMENTS)
+    assert run["notes"].startswith("Forecast only: the web agents failed.")
+
+
+def test_a_failed_pass_is_marked_and_frees_the_slot(demo_copy, monkeypatch):
+    monitor = MonitorService(demo_copy)
+
+    def explode(*_):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(monitor.forecaster, "summaries", explode)
+    with pytest.raises(RuntimeError):
         monitor.run()
     assert monitor.memory.list_runs(limit=1)[0]["status"] == "failed"
     MonitorService(demo_copy).run()

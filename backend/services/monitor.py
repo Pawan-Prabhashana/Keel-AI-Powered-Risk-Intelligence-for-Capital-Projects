@@ -13,8 +13,10 @@ Both go through the same escalation policy and leave the same reasoning trace.
 
 import logging
 import threading
+from datetime import date
 from typing import Any, Callable, Dict, List, Optional
 
+from agents.errors import explain
 from config.settings import Settings
 from ml.schedule import drivers
 from repositories import FindingsRepo, ForecastRepo
@@ -34,6 +36,11 @@ Panel = Callable[[List[Dict[str, Any]]], List[Judgment]]
 
 class PassInProgress(RuntimeError):
     """Raised when a pass is requested while another one is running."""
+
+
+def _day(iso: str) -> str:
+    moment = date.fromisoformat(iso)
+    return f"{moment.day} {moment:%B %Y}"
 
 
 def schedule_judgment(forecast: Dict[str, Any], detail_drivers: List[Dict[str, Any]],
@@ -59,9 +66,9 @@ def schedule_judgment(forecast: Dict[str, Any], detail_drivers: List[Dict[str, A
         "source": "forecast",
         "schedule_variance_days": variance,
         "verdict_text": (
-            f"{p:.0%} chance of missing the {forecast['needed_on']} need date. The supplier "
-            f"forecasts {forecast['forecast_on']}, {position} the date; the simulation puts 80% "
-            f"of outcomes by {forecast['p80_on']}.{main}"
+            f"{p:.0%} chance of missing the need date of {_day(forecast['needed_on'])}. The "
+            f"supplier forecasts {_day(forecast['forecast_on'])}, {position} it. In the "
+            f"simulation, 80% of outcomes arrive by {_day(forecast['p80_on'])}.{main}"
         ),
         "why_material": (
             f"expected lateness is {days:.1f} days, worth about "
@@ -147,10 +154,15 @@ class MonitorService:
             targets = sorted(before.values(), key=lambda f: -f["expected_cost"])
             targets = targets[: self.settings.agent_shipments_per_pass]
             states = self.forecaster.states(as_of, run_id)
-            judgments = self.panel([
-                {**states[f["shipment_id"]]["shipment"], "forecast": f} for f in targets])
-            note_parts.append(
-                f"Risk panel returned {len(judgments)} finding(s) on {len(targets)} shipment(s).")
+            try:
+                judgments = self.panel([
+                    {**states[f["shipment_id"]]["shipment"], "forecast": f} for f in targets])
+                note_parts.append(f"Web agents returned {len(judgments)} finding(s) on "
+                                  f"{len(targets)} shipment(s).")
+            except Exception as error:
+                # Forecasts do not depend on the web, so the pass goes on.
+                logger.exception("The risk panel failed")
+                note_parts.append(f"Forecast only: the web agents failed. {explain(error)}")
         elif judgments is None:
             note_parts.append("Forecast only: no Anthropic key, so the web agents did not run.")
 

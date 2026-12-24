@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 from ml import mitigation, predictor, schedule
+from ml.features import LABELS
 from repositories import CorrelationRepo, FindingsRepo, ForecastRepo, PortfolioRepo
 from repositories.feedback_repo import FeedbackRepo
 
@@ -185,8 +186,11 @@ class ForecastService:
                     for e in state.events
                 ],
                 "model": {
-                    k: item["prediction"][k]
-                    for k in ("p_late", "upper90_days", "contributions", "out_of_range")
+                    "p_late": item["prediction"]["p_late"],
+                    "upper90_days": item["prediction"]["upper90_days"],
+                    "contributions": item["prediction"]["contributions"],
+                    "out_of_range": [
+                        LABELS[name].lower() for name in item["prediction"]["out_of_range"]],
                 },
                 "history": self.forecasts.history(shipment_id),
             }

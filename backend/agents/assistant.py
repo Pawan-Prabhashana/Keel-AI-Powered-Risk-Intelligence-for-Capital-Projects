@@ -16,6 +16,7 @@ import anthropic
 from starlette.concurrency import run_in_threadpool
 
 from agents import grounding, offline
+from agents.errors import explain
 from agents.tools import Toolbox
 from config.settings import Settings
 
@@ -48,21 +49,6 @@ escalations and plans belong to a person in the console.
 """
 
 
-def error_message(error: Exception) -> str:
-    """What to tell the user when the model provider fails."""
-    if isinstance(error, anthropic.AuthenticationError):
-        return "Anthropic rejected the API key. Check ANTHROPIC_API_KEY."
-    if isinstance(error, anthropic.NotFoundError):
-        return "The configured model is not available on this key. Check ANTHROPIC_MODEL."
-    if isinstance(error, anthropic.RateLimitError):
-        return "Anthropic is rate limiting this key. Try again in a minute."
-    if isinstance(error, anthropic.BadRequestError) and "credit" in str(error).lower():
-        return "This Anthropic account is out of credit."
-    if isinstance(error, anthropic.APIConnectionError):
-        return "Could not reach Anthropic. Check the network connection."
-    return "The language model request failed. The server log has the details."
-
-
 class Assistant:
     def __init__(self, settings: Settings, client: Optional[anthropic.AsyncAnthropic] = None):
         self.settings = settings
@@ -83,7 +69,7 @@ class Assistant:
                 yield event
         except anthropic.APIError as error:
             logger.exception("Assistant request failed")
-            yield {"type": "error", "message": error_message(error)}
+            yield {"type": "error", "message": explain(error)}
 
     async def _offline(self, question: str) -> AsyncIterator[Dict[str, Any]]:
         answer, calls = await run_in_threadpool(offline.answer, question, self.toolbox)

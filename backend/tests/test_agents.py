@@ -3,7 +3,7 @@
 import asyncio
 
 import anthropic
-import httpx
+import httpx2
 import pytest
 
 from agents.assistant import Assistant
@@ -79,9 +79,9 @@ def test_history_always_starts_with_the_user(demo_settings):
 
 
 def test_provider_errors_are_explained(demo_settings):
-    request = httpx.Request("POST", "https://api.anthropic.com")
+    request = httpx2.Request("POST", "https://api.anthropic.com")
     error = anthropic.AuthenticationError(
-        "bad key", response=httpx.Response(401, request=request), body=None)
+        "bad key", response=httpx2.Response(401, request=request), body=None)
     events = ask(demo_settings, "Hi", FakeAnthropic([error]))
     assert events == [{"type": "error",
                        "message": "Anthropic rejected the API key. Check ANTHROPIC_API_KEY."}]
@@ -190,6 +190,6 @@ def test_invalid_judgments_are_sent_back(demo_settings):
 
 def test_a_total_outage_fails_the_pass(demo_settings):
     error = anthropic.APIConnectionError(
-        request=httpx.Request("POST", "https://api.anthropic.com"))
+        request=httpx2.Request("POST", "https://api.anthropic.com"))
     with pytest.raises(anthropic.APIConnectionError):
         RiskPanel(demo_settings, FakeAnthropic(lambda _: error))([SHIPMENT])
