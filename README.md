@@ -8,6 +8,10 @@
   Delivery risk intelligence for the equipment that capital projects wait on.
 </p>
 
+<p align="center">
+  <a href="https://keel-ai-powered-risk-intelligence-f.vercel.app/portfolio"><b>Open the live demo</b></a>
+</p>
+
 A late transformer can stall a power plant for months. Keel watches every long-lead shipment, estimates how likely it is to miss its date, works out why, and finds the cheapest way to fix it. It asks a person only when their judgment would change the outcome.
 
 ![Portfolio overview](docs/images/portfolio.png)
