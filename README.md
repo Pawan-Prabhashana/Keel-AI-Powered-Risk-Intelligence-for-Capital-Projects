@@ -19,7 +19,7 @@ A late transformer can stall a power plant for months. Keel watches every long-l
 | **Predicts** | A gradient-boosted model, trained on 7,030 real international deliveries, scores the chance of a late handover and explains each score with SHAP values. |
 | **Simulates** | A Monte Carlo schedule model turns milestones, supplier history and open risks into a delivery date distribution and an expected cost. A strike or a struggling factory hits every shipment it touches at once. |
 | **Plans** | An integer programme picks the set of mitigations that saves the most within a budget. |
-| **Investigates** | Three Claude agents search the web for political, tariff and logistics risks. A fourth tries to prove them wrong. |
+| **Investigates** | Three agents search the web for political, tariff and logistics risks. A fourth tries to prove them wrong. |
 | **Escalates** | A tested policy decides what reaches a person, and records why. |
 | **Learns** | Each human decision adjusts later judgments by a capped, reversible amount. |
 | **Answers** | An assistant answers questions using Keel's own tools, then checks every figure in its answer against the data. |
@@ -47,13 +47,27 @@ docker compose up --build
 
 Open <http://localhost:3000>. The first start builds a demo portfolio of 14 shipments and replays eight weeks of monitoring, which takes a few seconds.
 
-To turn on the web agents and the full assistant, put an [Anthropic API key](https://platform.claude.com/) in `backend/.env` and start again:
+To turn on the web agents and the full assistant, copy the settings file, add a model key and start again:
 
 ```bash
 cp backend/.env.example backend/.env
 ```
 
-A monitoring pass with a key makes at least 3 model calls and up to 12 web searches. Lower `ANTHROPIC_SEARCH_MAX_USES` to spend less.
+| Model | Cost | Settings |
+|---|---|---|
+| Gemini Flash-Lite | Free tier, no card | [`GEMINI_API_KEY`](https://aistudio.google.com/apikey) |
+| Any OpenAI-style endpoint, such as a local Ollama | Depends | `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` |
+| Claude | Paid | [`ANTHROPIC_API_KEY`](https://platform.claude.com/) |
+
+Claude searches the web itself. The others search the news through [Tavily](https://tavily.com), which allows some searches without a key. A monitoring pass makes about 7 to 15 model calls and up to 12 searches. Lower `SEARCHES_PER_AGENT` to use less.
+
+On a slow connection, build one image at a time. An interrupted download picks up where it left off:
+
+```bash
+docker compose build backend
+docker compose build frontend
+docker compose up
+```
 
 ## How well the model works
 
@@ -95,7 +109,7 @@ flowchart LR
 A few decisions worth knowing about:
 
 - **Probabilities come from statistics, not from a language model.** Agents contribute events with a severity and a confidence. The simulation turns those into dates and money.
-- **Claims need sources.** An agent's citation is kept only if its URL appeared in that agent's search results. A serious claim without a verified source loses confidence.
+- **Claims need sources.** An agent's citation is kept only if its URL appeared in that agent's search results. If the searches fail, the pass says so instead of reporting an all-clear. A serious claim without a verified source loses confidence.
 - **The sceptic can only lower confidence.** It cannot talk the system into more alarm.
 - **New evidence beats learned silence.** If a risk grows past what a person accepted, or the date slips again, it comes back.
 - **Keel never acts.** It proposes plans. A person approves or rejects them, and nothing is booked or bought.
@@ -122,9 +136,15 @@ make test        # lint, types, unit and API tests, production build
 
 Retrain with `make train`. CI retrains on every push and fails if the results drift from the published ones.
 
-## Before you put it online
+## Public demo on Vercel
 
-- The console has no login. Compose binds it to your own machine. Put a reverse proxy with authentication in front, or set `READ_ONLY=true` for a public demo.
+`vercel.json` deploys the console and a read-only backend as one project. Import the repository on Vercel and press Deploy. There is nothing to configure.
+
+The demo needs no keys. Visitors can explore everything, run the planner and ask the assistant its built-in kinds of question, but nothing they do is stored and no model is called. That is deliberate: a public page would spend your quota, and Google does not allow its free tier in apps offered to people in the EEA, Switzerland or the UK.
+
+## Before you put a full copy online
+
+- The console has no login. Compose binds it to your own machine. Put a reverse proxy with authentication in front of it.
 - Set `KEEL_API_KEY` so that only the console can change data through the API.
 - State lives in SQLite and in memory, so run one backend container. Moving to several would mean replacing the pass lock, rate limiter and cache.
 - The demo's dates are relative to the day it was built. Run `docker compose down --volumes` and start again to refresh them.
