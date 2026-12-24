@@ -1,0 +1,30 @@
+services:
+  backend:
+    build: ./backend
+    # Optional settings, such as an Anthropic key. See backend/.env.example.
+    env_file:
+      - path: ./backend/.env
+        required: false
+    environment:
+      DB_PATH: /data/keel.db
+      KEEL_API_KEY: ${KEEL_API_KEY:-}
+    volumes:
+      - keel-data:/data
+    restart: unless-stopped
+
+  frontend:
+    build: ./frontend
+    environment:
+      BACKEND_URL: http://backend:8000
+      KEEL_API_KEY: ${KEEL_API_KEY:-}
+    ports:
+      # Bound to this machine. Put a reverse proxy with a login in front
+      # before exposing it to a network.
+      - "127.0.0.1:${PORT:-3000}:3000"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  keel-data:
