@@ -1,10 +1,10 @@
 import { cn } from '@/lib/utils';
 
 /**
- * ConfidenceMeter — how sure the agent is, 0–100. Deliberately rendered in
+ * ConfidenceMeter: how sure the agent is, 0 to 100. Deliberately rendered in
  * cool neutral tones and as discrete segments so it never reads as severity
  * (which is a solid colored band). Low confidence dims the fill; it does not
- * turn red — uncertainty is not danger.
+ * turn red, uncertainty is not danger.
  */
 export function ConfidenceMeter({
   value,
@@ -21,7 +21,7 @@ export function ConfidenceMeter({
 }) {
   const clamped = Math.max(0, Math.min(100, value));
   const filled = Math.round((clamped / 100) * segments);
-  // Confidence is dimmer when it is low — a faint read is a faint signal.
+  // Confidence is dimmer when it is low, a faint read is a faint signal.
   const strong = clamped >= 75;
   const fillColor = strong ? 'bg-fg-muted' : clamped >= 50 ? 'bg-fg-subtle' : 'bg-fg-faint';
 

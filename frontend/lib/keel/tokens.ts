@@ -1,7 +1,7 @@
 /**
  * The single source of truth for Keel's meaning-bearing visual language in
  * TypeScript. Colors here are token *names* (Tailwind classes / CSS var
- * references), never raw hex — the hexes live in globals.css.
+ * references), never raw hex: the hexes live in globals.css.
  */
 
 /* ---- Severity -------------------------------------------------------- */
@@ -64,7 +64,7 @@ const SEVERITY_META: Record<SeverityBand, SeverityMeta> = {
   },
 };
 
-/** Maps a 0–100 severity to its band. Bands are documented in globals.css. */
+/** Maps a 0 to 100 severity to its band. Bands are documented in globals.css. */
 export function severityBand(severity: number): SeverityBand {
   if (severity >= 80) return 'critical';
   if (severity >= 60) return 'high';
@@ -137,6 +137,7 @@ export type ReasonCode =
   | 'CONFIDENT_MODERATE_RISK'
   | 'LOW_CONFIDENCE_LOW_STAKES'
   | 'HUMAN_ALREADY_DECIDED'
+  | 'HUMAN_ACKNOWLEDGED'
   | 'FEEDBACK_SUPPRESSED'
   | 'FEEDBACK_DOWNWEIGHTED';
 

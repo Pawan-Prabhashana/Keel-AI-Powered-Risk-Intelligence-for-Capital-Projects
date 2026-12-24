@@ -1,7 +1,7 @@
 import { cn } from '@/lib/utils';
 
 /**
- * Skeleton — a single shimmering placeholder bar. Uses the well surface so it
+ * Skeleton: a single shimmering placeholder bar. Uses the well surface so it
  * sits quietly inside a panel while data loads.
  */
 export function Skeleton({ className }: { className?: string }) {
@@ -9,7 +9,7 @@ export function Skeleton({ className }: { className?: string }) {
 }
 
 /**
- * A table-shaped loading state — the shape phase 9 shows before rows arrive.
+ * A table-shaped loading state.
  */
 export function TableSkeleton({ rows = 5, cols = 5 }: { rows?: number; cols?: number }) {
   return (
@@ -26,7 +26,6 @@ export function TableSkeleton({ rows = 5, cols = 5 }: { rows?: number; cols?: nu
               <Skeleton
                 key={c}
                 className={cn('h-3.5 flex-1', c === 0 && 'max-w-[90px]')}
-                // vary the fills a touch so it reads as data, not stripes
               />
             ))}
           </div>
@@ -45,6 +44,16 @@ export function StatSkeleton() {
       <Skeleton className="h-2.5 w-20" />
       <Skeleton className="mt-4 h-8 w-16" />
       <Skeleton className="mt-3 h-2.5 w-28" />
+    </div>
+  );
+}
+
+/** A tall panel while its contents load. */
+export function PanelSkeleton({ className }: { className?: string }) {
+  return (
+    <div className={cn('rounded-lg border border-line bg-panel p-4', className)}>
+      <Skeleton className="h-3 w-32" />
+      <Skeleton className="mt-4 h-48 w-full" />
     </div>
   );
 }

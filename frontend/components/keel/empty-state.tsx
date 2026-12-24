@@ -1,7 +1,9 @@
+import { TriangleAlert } from 'lucide-react';
+import { ActionButton } from '@/components/keel/bits';
 import { cn } from '@/lib/utils';
 
 /**
- * EmptyState — the honest "nothing here" panel. Calm, never alarming; an empty
+ * EmptyState: the honest "nothing here" panel. Calm, never alarming; an empty
  * escalation queue is good news, so it reads nominal, not error.
  */
 export function EmptyState({
@@ -33,5 +35,17 @@ export function EmptyState({
       {description && <p className="mt-1 max-w-sm text-xs text-fg-subtle">{description}</p>}
       {action && <div className="mt-4">{action}</div>}
     </div>
+  );
+}
+
+/** A failed load, with a way to try again. */
+export function ErrorState({ message, onRetry }: { message: string; onRetry: () => void }) {
+  return (
+    <EmptyState
+      icon={TriangleAlert}
+      title="This could not be loaded"
+      description={message}
+      action={<ActionButton onClick={onRetry}>Try again</ActionButton>}
+    />
   );
 }

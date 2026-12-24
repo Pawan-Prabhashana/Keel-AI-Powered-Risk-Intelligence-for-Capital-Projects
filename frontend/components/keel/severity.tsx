@@ -6,7 +6,7 @@ import {
 } from '@/lib/keel/tokens';
 
 /**
- * SeverityBadge — a labelled band chip with the mono severity number. The
+ * SeverityBadge: a labelled band chip with the mono severity number. The
  * single most-repeated atom in the product; the severity color language lives
  * here and nowhere else.
  */
@@ -47,7 +47,7 @@ export function SeverityBadge({
 }
 
 /**
- * RiskPill — a compact solid dot + number, for dense table cells where a full
+ * RiskPill, a compact solid dot + number, for dense table cells where a full
  * badge is too heavy.
  */
 export function RiskPill({ severity, className }: { severity: number; className?: string }) {
@@ -63,7 +63,7 @@ export function RiskPill({ severity, className }: { severity: number; className?
 }
 
 /**
- * SeverityBar — a thin filled meter, for a shipment's peak severity at a
+ * SeverityBar, a thin filled meter, for a shipment's peak severity at a
  * glance. Fill color tracks the band.
  */
 export function SeverityBar({

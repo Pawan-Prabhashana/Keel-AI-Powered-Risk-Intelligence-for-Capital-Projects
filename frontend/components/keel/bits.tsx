@@ -1,8 +1,11 @@
+import Link from 'next/link';
 import { cn } from '@/lib/utils';
-import type { RiskDomain, Shipment } from '@/lib/keel/placeholder';
+import { outlook } from '@/lib/keel/format';
+import { severityMeta } from '@/lib/keel/tokens';
+import type { RiskDomain } from '@/lib/keel/types';
 
 /**
- * DomainTag — the risk domain (political / tariff / logistics / schedule) as a
+ * DomainTag: the risk domain (political / tariff / logistics / schedule) as a
  * quiet mono tag. Domains are neutral classification, not severity, so they
  * stay in the text tiers.
  */
@@ -19,37 +22,20 @@ export function DomainTag({ domain, className }: { domain: RiskDomain; className
   );
 }
 
-const STATUS_META: Record<
-  Shipment['status'],
-  { label: string; dot: string; text: string }
-> = {
-  on_track: { label: 'On track', dot: 'var(--sev-nominal)', text: 'text-sev-nominal' },
-  watch: { label: 'Watch', dot: 'var(--sev-low)', text: 'text-sev-low' },
-  at_risk: { label: 'At risk', dot: 'var(--sev-high)', text: 'text-sev-high' },
-  breached: { label: 'Breached', dot: 'var(--sev-critical)', text: 'text-sev-critical' },
-};
-
-/**
- * ShipmentStatus — a status dot + label for a shipment's overall health.
- */
-export function ShipmentStatus({
-  status,
-  className,
-}: {
-  status: Shipment['status'];
-  className?: string;
-}) {
-  const meta = STATUS_META[status];
+/** How a shipment is likely to turn out, from its chance of missing the need date. */
+export function OutlookTag({ pMiss, className }: { pMiss: number; className?: string }) {
+  const { label, severity } = outlook(pMiss);
+  const meta = severityMeta(severity);
   return (
-    <span className={cn('inline-flex items-center gap-1.5', className)}>
-      <span className="size-1.5 rounded-full" style={{ backgroundColor: meta.dot }} />
-      <span className={cn('text-xs font-medium', meta.text)}>{meta.label}</span>
+    <span className={cn('inline-flex items-center gap-1.5 whitespace-nowrap', className)}>
+      <span className="size-1.5 rounded-full" style={{ backgroundColor: meta.cssVar }} />
+      <span className={cn('text-xs font-medium', meta.fg)}>{label}</span>
     </span>
   );
 }
 
 /**
- * VarianceValue — signed schedule variance in days. Ahead of plan is calm,
+ * VarianceValue, signed schedule variance in days. Ahead of plan is calm,
  * behind plan warms with the size of the slip.
  */
 export function VarianceValue({ days, className }: { days: number; className?: string }) {
@@ -80,32 +66,48 @@ const ACTION_TONE: Record<ActionTone, string> = {
   ghost: 'border border-transparent text-fg-muted hover:bg-well hover:text-fg',
 };
 
-/**
- * ActionButton — the console's button. `signal` is the amber CTA reserved for
- * attention-grade actions (Review, Escalate); everything else is neutral.
- */
+const ACTION_BASE =
+  'inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-medium transition-colors disabled:opacity-50';
+
+interface ActionLook {
+  tone?: ActionTone;
+  icon?: React.ComponentType<{ className?: string }>;
+}
+
+/** The console's button. `signal` is amber and reserved for what needs a person. */
 export function ActionButton({
   tone = 'neutral',
   icon: Icon,
   children,
   className,
   ...props
-}: {
-  tone?: ActionTone;
-  icon?: React.ComponentType<{ className?: string }>;
-} & React.ButtonHTMLAttributes<HTMLButtonElement>) {
+}: ActionLook & React.ButtonHTMLAttributes<HTMLButtonElement>) {
   return (
-    <button
-      className={cn(
-        'inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-medium transition-colors',
-        'outline-none focus-visible:ring-2 focus-visible:ring-signal disabled:opacity-50',
-        ACTION_TONE[tone],
-        className
-      )}
-      {...props}
-    >
+    <button type="button" className={cn(ACTION_BASE, ACTION_TONE[tone], className)} {...props}>
       {Icon && <Icon className="size-3.5" />}
       {children}
     </button>
+  );
+}
+
+/** A link that looks like an ActionButton. Downloads bypass the router. */
+export function ActionLink({
+  tone = 'neutral',
+  icon: Icon,
+  children,
+  href,
+  download = false,
+}: ActionLook & { href: string; children: React.ReactNode; download?: boolean }) {
+  const className = cn(ACTION_BASE, ACTION_TONE[tone]);
+  const content = (
+    <>
+      {Icon && <Icon className="size-3.5" />}
+      {children}
+    </>
+  );
+  return download ? (
+    <a href={href} download className={className}>{content}</a>
+  ) : (
+    <Link href={href} className={className}>{content}</Link>
   );
 }

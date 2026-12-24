@@ -2,10 +2,10 @@ import { cn } from '@/lib/utils';
 import { STAGE_META, type Stage } from '@/lib/keel/tokens';
 
 /**
- * StageChip — labels a step in a reasoning chain. Each of the eight stages has
+ * StageChip: labels a step in a reasoning chain. Each of the eight stages has
  * a consistent low-chroma hue so a chain is scannable by color. An `origin`
  * of "system" (Keel derived it) vs "agent" (the model reported it) is shown as
- * a subtle suffix — the two must never be confused.
+ * a subtle suffix, the two must never be confused.
  */
 export function StageChip({
   stage,

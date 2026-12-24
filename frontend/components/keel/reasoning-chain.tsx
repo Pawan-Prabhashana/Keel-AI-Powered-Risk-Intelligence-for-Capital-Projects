@@ -1,13 +1,12 @@
 import { cn } from '@/lib/utils';
 import { StageChip } from '@/components/keel/stage-chip';
 import { STAGE_META } from '@/lib/keel/tokens';
-import type { ReasoningStep } from '@/lib/keel/placeholder';
+import type { ReasoningStep } from '@/lib/keel/types';
 
 /**
- * ReasoningChain — the "why" behind a finding, rendered as an ordered,
+ * ReasoningChain: the "why" behind a finding, rendered as an ordered,
  * color-coded trace. Each step shows its stage, origin (agent vs system) and
- * content, connected by a spine so the chain reads top-to-bottom. This is the
- * body Phase 9 drops into the DetailPanel.
+ * content, connected by a spine so the chain reads top-to-bottom.
  */
 export function ReasoningChain({
   steps,
@@ -22,7 +21,7 @@ export function ReasoningChain({
         const meta = STAGE_META[step.stage];
         const last = i === steps.length - 1;
         return (
-          <li key={step.index} className="relative flex gap-3 pb-4 last:pb-0">
+          <li key={step.step_index} className="relative flex gap-3 pb-4 last:pb-0">
             {/* spine + node */}
             <div className="relative flex flex-col items-center">
               <span
@@ -36,16 +35,16 @@ export function ReasoningChain({
             <div className="min-w-0 flex-1 pb-1">
               <div className="flex flex-wrap items-center gap-2">
                 <StageChip stage={step.stage} origin={step.origin} size="sm" />
-                {step.tool && (
-                  <span className="font-mono text-[0.625rem] text-fg-subtle">{step.tool}</span>
+                {step.tool_used && (
+                  <span className="font-mono text-[0.625rem] text-fg-subtle">{step.tool_used}</span>
                 )}
-                {typeof step.confidence === 'number' && (
+                {step.confidence_at_step !== null && (
                   <span className="ml-auto font-mono text-[0.625rem] text-fg-subtle">
-                    conf {step.confidence}
+                    conf {step.confidence_at_step}
                   </span>
                 )}
               </div>
-              <p className="mt-1.5 text-sm leading-relaxed text-fg-muted">{step.content}</p>
+              <p className="mt-1.5 break-words text-sm leading-relaxed text-fg-muted">{step.content}</p>
             </div>
           </li>
         );

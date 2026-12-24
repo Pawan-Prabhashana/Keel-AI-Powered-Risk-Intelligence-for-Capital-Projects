@@ -12,9 +12,7 @@ import { X } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
 /**
- * DetailPanel — a right-hand slide-over. In phase 9 this holds the full
- * reasoning chain for an escalation; here it is a styled, keyboard-dismissible
- * shell (Esc / overlay click / close button) ready to accept that content.
+ * DetailPanel: a right-hand slide-over, closed with Esc, the overlay or its button.
  *
  * Works controlled (`open` / `onOpenChange`) or uncontrolled via `trigger`.
  */

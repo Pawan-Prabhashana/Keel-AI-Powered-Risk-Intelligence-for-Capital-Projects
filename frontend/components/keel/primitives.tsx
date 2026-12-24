@@ -1,7 +1,7 @@
 import { cn } from '@/lib/utils';
 
 /**
- * Page frame — consistent gutters and max width for every section.
+ * Page frame: consistent gutters and max width for every section.
  */
 export function PageContainer({
   className,
@@ -18,7 +18,7 @@ export function PageContainer({
 }
 
 /**
- * PageHeader — eyebrow, title, description and a right-aligned action slot.
+ * PageHeader, eyebrow, title, description and a right-aligned action slot.
  */
 export function PageHeader({
   eyebrow,
@@ -42,18 +42,18 @@ export function PageHeader({
           <p className="mt-1.5 max-w-2xl text-sm text-fg-muted">{description}</p>
         )}
       </div>
-      {actions && <div className="flex items-center gap-2">{actions}</div>}
+      {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
     </div>
   );
 }
 
 /**
- * SectionCard — the primary container. A panel with an optional titled header
+ * SectionCard, the primary container. A panel with an optional titled header
  * bar. This is the box everything on the console lives in.
  */
 export function SectionCard({
   title,
-  eyebrow,
+  description,
   actions,
   padded = true,
   className,
@@ -61,7 +61,7 @@ export function SectionCard({
   children,
 }: {
   title?: React.ReactNode;
-  eyebrow?: string;
+  description?: React.ReactNode;
   actions?: React.ReactNode;
   padded?: boolean;
   className?: string;
@@ -79,10 +79,10 @@ export function SectionCard({
       {(title || actions) && (
         <header className="flex items-center justify-between gap-3 border-b border-line px-4 py-3">
           <div className="min-w-0">
-            {eyebrow && <p className="eyebrow mb-1">{eyebrow}</p>}
             {title && (
               <h2 className="truncate text-sm font-semibold tracking-tight text-fg">{title}</h2>
             )}
+            {description && <p className="mt-1 text-xs text-fg-subtle">{description}</p>}
           </div>
           {actions && <div className="flex shrink-0 items-center gap-2">{actions}</div>}
         </header>
@@ -111,22 +111,5 @@ export function Field({
       <span className="label-micro">{label}</span>
       <span className={cn('text-sm text-fg', mono && 'font-mono tracking-tight')}>{children}</span>
     </div>
-  );
-}
-
-/**
- * MonoValue — the canonical way to render a datum. Numbers are the product.
- */
-export function MonoValue({
-  children,
-  className,
-  tone,
-}: {
-  children: React.ReactNode;
-  className?: string;
-  tone?: string; // a text color utility
-}) {
-  return (
-    <span className={cn('font-mono tabular-nums tracking-tight', tone, className)}>{children}</span>
   );
 }

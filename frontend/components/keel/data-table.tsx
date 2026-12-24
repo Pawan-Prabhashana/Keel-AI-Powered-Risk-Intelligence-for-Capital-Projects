@@ -22,9 +22,9 @@ export interface Column<T> {
 type SortState = { key: string; dir: 'asc' | 'desc' } | null;
 
 /**
- * DataTable — the console's dense list. Numeric columns are mono and
+ * DataTable: the console's dense list. Numeric columns are mono and
  * right-aligned so figures line up; headers with a sort accessor are
- * clickable. Presentational and generic — hand it rows and columns.
+ * clickable. Presentational and generic, hand it rows and columns.
  */
 export function DataTable<T>({
   columns,
@@ -89,7 +89,7 @@ export function DataTable<T>({
                   scope="col"
                   style={{ width: c.width }}
                   className={cn(
-                    'label-micro select-none whitespace-nowrap px-3 py-2.5 align-middle',
+                    'select-none whitespace-nowrap px-3 py-2.5 align-middle text-xs font-medium text-fg-subtle',
                     alignClass(c)
                   )}
                 >

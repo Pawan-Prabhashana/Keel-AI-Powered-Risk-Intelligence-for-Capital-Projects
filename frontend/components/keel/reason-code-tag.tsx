@@ -2,7 +2,7 @@ import { cn } from '@/lib/utils';
 import type { FindingAction, ReasonCode } from '@/lib/keel/tokens';
 
 /**
- * ReasonCodeTag — renders an escalation-policy reason code as a mono tag. The
+ * ReasonCodeTag: renders an escalation-policy reason code as a mono tag. The
  * tone follows the *action*, not the code: escalate reads amber (attention),
  * inform reads muted, auto-resolve reads calm. This keeps the queue honest —
  * the loud tags are the ones that need a person.
@@ -26,6 +26,7 @@ const REASON_LABEL: Record<ReasonCode, string> = {
   CONFIDENT_MODERATE_RISK: 'Confident · moderate',
   LOW_CONFIDENCE_LOW_STAKES: 'Low confidence · low stakes',
   HUMAN_ALREADY_DECIDED: 'Human already decided',
+  HUMAN_ACKNOWLEDGED: 'Human confirmed',
   FEEDBACK_SUPPRESSED: 'Feedback · suppressed',
   FEEDBACK_DOWNWEIGHTED: 'Feedback · downweighted',
 };
