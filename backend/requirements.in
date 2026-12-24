@@ -1,0 +1,11 @@
+fastapi>=0.115,<1
+uvicorn[standard]>=0.32,<1
+pydantic>=2.9,<3
+pydantic-settings>=2.6,<3
+anthropic>=2.0,<3
+numpy>=2.0,<3
+pandas>=2.2,<4
+scipy>=1.14,<2
+lightgbm>=4.5,<5
+model2vec>=0.6,<1
+python-docx>=1.1,<2
